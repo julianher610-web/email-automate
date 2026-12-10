@@ -3,11 +3,27 @@ from openpyxl import load_workbook, Workbook
 from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.worksheet.datavalidation import DataValidation
 from lxml import etree as E
+from contextlib import closing, contextmanager
 from pathlib import Path
 from io import BytesIO
-import zipfile,re,uuid,datetime,sqlite3,json
+import zipfile,re,uuid,datetime,sqlite3,json,sys
+import logging
+from observability import (
+ ERROR_LABELS, SYNC_COUNTS, SYNC_ERRORS, SyncDiagnostics,
+ duration_ms, error_type, install_http_logging, log_event, utc_now,
+)
 BASE=Path(__file__).resolve().parent
 app=Flask(__name__); app.config['MAX_CONTENT_LENGTH']=512*1024*1024
+TELEMETRY = install_http_logging(app, BASE/'telemetria.jsonl')
+OUTLOOK_AVAILABLE = sys.platform == 'win32'
+OUTLOOK_REQUIRED = 'El envío, la sincronización de respuestas y los recordatorios requieren Outlook clásico en Windows.'
+SYNC_INTERVAL_SECONDS = 300
+OBSERVATION_STARTED_AT = utc_now()
+
+@app.context_processor
+def outlook_context():
+ return dict(outlook_available=OUTLOOK_AVAILABLE,outlook_required=OUTLOOK_REQUIRED)
+
 NS={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
 TYPES={p.stem:p for p in (BASE/'plantillas').glob('*.docx')}
 HEAD=list(next(load_workbook(BASE/'Base de datos confirmaciones.xlsx',read_only=True)['BD'].values))
@@ -16,8 +32,12 @@ GROUPS=[("Cliente de revisoría fiscal",["NombreCompaniaAuditada","NitCompaniaAu
 COMMON=[h for _,hs in GROUPS for h in hs]
 OPTIONAL=set(THIRD[3:])
 THIRD=["_IdCircularizacion"]+THIRD
+@contextmanager
 def db():
- c=sqlite3.connect(BASE/'prueba.sqlite'); c.execute('create table if not exists registros(id text primary key, datos text)'); c.execute('create table if not exists encargos(id text primary key, datos text)'); return c
+ with closing(sqlite3.connect(BASE/'prueba.sqlite')) as c, c:
+  c.execute('create table if not exists registros(id text primary key, datos text)')
+  c.execute('create table if not exists encargos(id text primary key, datos text)')
+  yield c
 
 def fields(xml):
  return [(p,p.xpath('.//w:t',namespaces=NS)) for p in xml.xpath('//w:p',namespaces=NS)]
@@ -57,7 +77,7 @@ def generate(d):
 
 def val(v):
  return v.strftime('%d/%m/%Y') if isinstance(v,(datetime.date,datetime.datetime)) else str(v).strip() if v is not None else ''
-PAGE='''<!doctype html><html lang="es"><meta charset="utf-8"><title>Circularizaciones</title><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{max-width:1100px;margin:auto;padding:25px}section{background:white;padding:22px;border-radius:12px;margin-bottom:18px}button,a.btn{background:#205b94;color:white;padding:10px 16px;border:0;border-radius:6px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #ddd}small{color:#52677c}input,select{padding:9px;max-width:100%}.error{color:#a12626;white-space:pre-wrap}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión 7.3 · Flujo unificado · Gestión de confirmaciones externas</header><main><section><h1 style="font-size:30px;margin-top:0">CONFIRMACIONES</h1><div style="width:56px;height:3px;background:#f0b323"></div><p>La norma de auditoría pertinente es la NIA 505, Confirmaciones externas. La norma especifica que el objetivo del auditor, al utilizar procedimientos de confirmación externa, es diseñar y aplicar dichos procedimientos para obtener pruebas de auditoría pertinentes y fiables, aunque las normas internacionales de auditoría no exigen expresamente la utilización de confirmaciones externas.</p><p><strong>Manual de Auditoría Global de Crowe · Capítulo 27</strong></p><a class="btn" href="/static/Capitulo_27.pdf" target="_blank" rel="noopener">Consultar metodología de auditoría (PDF)</a></section><details {% if not jobs %}open{% endif %}><summary style="font-size:22px;font-weight:700;cursor:pointer;padding:18px 22px;background:white;border-radius:12px;margin-bottom:18px">Crear nuevo encargo</summary><section><h2>Crear encargo</h2><form method="post" action="/encargo">{% for title,hs in groups %}<h3>{{title}}</h3><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px">{% for h in hs %}<label>{{labels.get(h,h)}}<br><input name="{{h}}" required {% if h.startswith('Fecha') %}type="date"{% elif 'Correo' in h or h=='DestinatarioCliente' %}type="email"{% endif %} value="{{defaults.get(h,'')}}"></label>{% endfor %}</div>{% endfor %}<p><button>Guardar encargo</button></p></form></section></details><section><h2>Encargos existentes</h2><p class="error">{{error}}</p><form method="get" action="/"><select name="cliente" onchange="this.form.submit()"><option value="">Seleccione encargo</option>{% for i,d in jobs %}<option value="{{key(d)}}" {% if key(d)==cliente %}selected{% endif %}>{{d.NombreCompaniaAuditada}} | {{d.FechaCorte}}</option>{% endfor %}</select><noscript><button>Consultar</button></noscript></form>{% if selected_id %}<p><a class="btn" href="/editar/{{selected_id}}">Editar encargo</a></p><p>{{selected.NombreCompaniaAuditada}} | NIT {{selected.NitCompaniaAuditada}} | {{selected.FechaCorte}}</p>{% endif %}</section><section><h2>Importar terceros</h2><p>Seleccione el encargo y cargue el Excel de nueve columnas (ID opcional; se genera si queda vacío). </p><form method="post" action="/importar" enctype="multipart/form-data"><input type="hidden" name="encargo" value="{{selected_id or ''}}"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="excel" accept=".xlsx" required><button {% if not selected_id %}disabled{% endif %}>Validar e importar</button></form><a href="/terceros">Descargar Excel simplificado</a> · <a href="/consolidado?cliente={{cliente|urlencode}}">Exportar consolidado</a> · <a href="/base">Base original (referencia)</a></section><section><h2>Gestión de cartas y envío ({{rows|length}})</h2>{% if cliente %}<p><a class="btn" href="/lote?cliente={{cliente|urlencode}}">Descargar cartas Word en ZIP</a></p><h3>Carga masiva PDF firmados</h3><form method="post" action="/masivos" enctype="multipart/form-data"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="pdfs" multiple accept=".pdf" required><button>Cargar PDF masivamente</button></form><form id="batchsend" method="post" action="/enviar" onsubmit="return confirm('¿Autoriza el envío de las cartas seleccionadas?')"><input type="hidden" name="cliente" value="{{cliente}}"><p>Remitente: {{selected.CorreoRemitente or 'Sin configurar: edite el encargo'}}</p><button type="button" onclick="document.querySelectorAll('input[name=ids]:not(:disabled)').forEach(x=>x.checked=true)">Seleccionar todas disponibles</button> <button {% if not selected.CorreoRemitente %}disabled{% endif %}>Enviar seleccionadas directamente</button></form><table><tr><th></th><th>ID</th><th>Tercero</th><th>Tipo</th><th>Correo tercero</th><th>Documento</th><th>Firma</th><th>Estado</th></tr>{% for id,d in rows %}{% set e,r,n,b=tr.get(id,([], '', '',0)) %}<tr><td><input form="batchsend" type="checkbox" name="ids" value="{{id}}" {% if id not in signed or e or r or b %}disabled{% endif %}></td><td>{{id}}</td><td>{{d.NombreTercero}}</td><td>{{d['TIPO DE CARTA']}}</td><td>{{d.CorreoContacto}}</td><td><a href="/carta/{{id}}">Word</a></td><td>{% if id in signed %}<a href="/firmada/{{id}}">PDF cargado</a>{% else %}<form method="post" action="/firma/{{id}}" enctype="multipart/form-data"><input type="file" name="pdf" accept=".pdf" required><button>Cargar PDF</button></form>{% endif %}</td><td>{{'Respondida' if r else 'Enviada' if e else 'Revisar' if b else 'Pendiente'}}<br><small>{{n}}</small></td></tr>{% endfor %}</table>{% else %}<p>Seleccione un encargo para gestionar sus cartas.</p>{% endif %}</section><section><h2>Seguimiento e informes</h2>{% if cliente %}<a class="btn" href="/seguimiento?cliente={{cliente|urlencode}}">Abrir tablero e informes</a>{% endif %}</section><section><h2>Integración Microsoft 365</h2><p>Outlook clásico: envíos y seguimiento local. </p></section></main></html>'''
+PAGE='''<!doctype html><html lang="es"><meta charset="utf-8"><title>Circularizaciones</title><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{max-width:1100px;margin:auto;padding:25px}section{background:white;padding:22px;border-radius:12px;margin-bottom:18px}button,a.btn{background:#205b94;color:white;padding:10px 16px;border:0;border-radius:6px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #ddd}small{color:#52677c}input,select{padding:9px;max-width:100%}.error{color:#a12626;white-space:pre-wrap}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión 7.3 · Flujo unificado · Gestión de confirmaciones externas</header><main><section><h1 style="font-size:30px;margin-top:0">CONFIRMACIONES</h1>{% if not outlook_available %}<p>{{outlook_required}}</p>{% endif %}<div style="width:56px;height:3px;background:#f0b323"></div><p>La norma de auditoría pertinente es la NIA 505, Confirmaciones externas. La norma especifica que el objetivo del auditor, al utilizar procedimientos de confirmación externa, es diseñar y aplicar dichos procedimientos para obtener pruebas de auditoría pertinentes y fiables, aunque las normas internacionales de auditoría no exigen expresamente la utilización de confirmaciones externas.</p><p><strong>Manual de Auditoría Global de Crowe · Capítulo 27</strong></p><a class="btn" href="/static/Capitulo_27.pdf" target="_blank" rel="noopener">Consultar metodología de auditoría (PDF)</a></section><details {% if not jobs %}open{% endif %}><summary style="font-size:22px;font-weight:700;cursor:pointer;padding:18px 22px;background:white;border-radius:12px;margin-bottom:18px">Crear nuevo encargo</summary><section><h2>Crear encargo</h2><form method="post" action="/encargo">{% for title,hs in groups %}<h3>{{title}}</h3><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px">{% for h in hs %}<label>{{labels.get(h,h)}}<br><input name="{{h}}" required {% if h.startswith('Fecha') %}type="date"{% elif 'Correo' in h or h=='DestinatarioCliente' %}type="email"{% endif %} value="{{defaults.get(h,'')}}"></label>{% endfor %}</div>{% endfor %}<p><button>Guardar encargo</button></p></form></section></details><section><h2>Encargos existentes</h2><p class="error">{{error}}</p><form method="get" action="/"><select name="cliente" onchange="this.form.submit()"><option value="">Seleccione encargo</option>{% for i,d in jobs %}<option value="{{key(d)}}" {% if key(d)==cliente %}selected{% endif %}>{{d.NombreCompaniaAuditada}} | {{d.FechaCorte}}</option>{% endfor %}</select><noscript><button>Consultar</button></noscript></form>{% if selected_id %}<p><a class="btn" href="/editar/{{selected_id}}">Editar encargo</a></p><p>{{selected.NombreCompaniaAuditada}} | NIT {{selected.NitCompaniaAuditada}} | {{selected.FechaCorte}}</p>{% endif %}</section><section><h2>Importar terceros</h2><p>Seleccione el encargo y cargue el Excel de nueve columnas (ID opcional; se genera si queda vacío). </p><form method="post" action="/importar" enctype="multipart/form-data"><input type="hidden" name="encargo" value="{{selected_id or ''}}"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="excel" accept=".xlsx" required><button {% if not selected_id %}disabled{% endif %}>Validar e importar</button></form><a href="/terceros">Descargar Excel simplificado</a> · <a href="/consolidado?cliente={{cliente|urlencode}}">Exportar consolidado</a> · <a href="/base">Base original (referencia)</a></section><section><h2>Gestión de cartas y envío ({{rows|length}})</h2>{% if cliente %}<p><a class="btn" href="/lote?cliente={{cliente|urlencode}}">Descargar cartas Word en ZIP</a></p><h3>Carga masiva PDF firmados</h3><form method="post" action="/masivos" enctype="multipart/form-data"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="pdfs" multiple accept=".pdf" required><button>Cargar PDF masivamente</button></form>{% if outlook_available %}<form id="batchsend" method="post" action="/enviar" onsubmit="return confirm('¿Autoriza el envío de las cartas seleccionadas?')"><input type="hidden" name="cliente" value="{{cliente}}"><p>Remitente: {{selected.CorreoRemitente or 'Sin configurar: edite el encargo'}}</p><button type="button" onclick="document.querySelectorAll('input[name=ids]:not(:disabled)').forEach(x=>x.checked=true)">Seleccionar todas disponibles</button> <button {% if not selected.CorreoRemitente %}disabled{% endif %}>Enviar seleccionadas directamente</button></form>{% endif %}<table><tr>{% if outlook_available %}<th></th>{% endif %}<th>ID</th><th>Tercero</th><th>Tipo</th><th>Correo tercero</th><th>Documento</th><th>Firma</th><th>Estado</th></tr>{% for id,d in rows %}{% set e,r,n,b=tr.get(id,([], '', '',0)) %}<tr>{% if outlook_available %}<td><input form="batchsend" type="checkbox" name="ids" value="{{id}}" {% if id not in signed or e or r or b %}disabled{% endif %}></td>{% endif %}<td>{{id}}</td><td>{{d.NombreTercero}}</td><td>{{d['TIPO DE CARTA']}}</td><td>{{d.CorreoContacto}}</td><td><a href="/carta/{{id}}">Word</a></td><td>{% if id in signed %}<a href="/firmada/{{id}}">PDF cargado</a>{% else %}<form method="post" action="/firma/{{id}}" enctype="multipart/form-data"><input type="file" name="pdf" accept=".pdf" required><button>Cargar PDF</button></form>{% endif %}</td><td>{{'Respondida' if r else 'Enviada' if e else 'Revisar' if b else 'Pendiente'}}<br><small>{{n}}</small></td></tr>{% endfor %}</table>{% else %}<p>Seleccione un encargo para gestionar sus cartas.</p>{% endif %}</section><section><h2>Seguimiento e informes</h2>{% if cliente %}<a class="btn" href="/seguimiento?cliente={{cliente|urlencode}}">Abrir tablero e informes</a>{% endif %}</section>{% if outlook_available %}<section><h2>Integración Microsoft 365</h2><p>Outlook clásico: envíos y seguimiento local. </p></section>{% endif %}</main></html>'''
 def records():
  with db() as c:return [(i,json.loads(d)) for i,d in c.execute('select id,datos from registros')]
 def key(d):return d['NombreCompaniaAuditada']+' | '+d['NitCompaniaAuditada']+' | '+d['FechaCorte']
@@ -194,14 +214,9 @@ def body(d):
  if t=='ABOGADOS':return f'Estimados señores:\n\nCon el propósito de obtener una confirmación independiente sobre los procesos, litigios y demás asuntos de {n}, identificada con NIT {nit}, en los cuales ustedes la representen, solicitamos amablemente confirmar esta información con corte al {f}.\n\nEs muy importante para nuestra revisión contar con su respuesta. En el formato adjunto encontrará más información sobre la confirmación solicitada.\n\nCordialmente,'
  if t=='VINCULADOS':return f'Estimados señores:\n\nCon el propósito de obtener una confirmación independiente de los saldos y las transacciones realizadas entre {n}, identificada con NIT {nit}, y ustedes, en calidad de partes vinculadas, solicitamos su colaboración confirmando la información correspondiente al ejercicio terminado el {f}.\n\nPara nuestra labor de auditoría es muy importante contar con su respuesta. En el formato adjunto encontrarán el detalle de la información solicitada y las instrucciones para su confirmación.\n\nAgradecemos de antemano su colaboración y oportuna respuesta.\n\nCordialmente,'
  return f'Estimados señores:\n\nAdjuntamos solicitud de confirmación de {n} con corte al {f}. Agradecemos remitir su respuesta directamente al equipo auditor indicado en la carta.\n\nCordialmente,'
-def promote_received(c):
- c.execute('create table if not exists respuesta_meta(id text primary key, fecha text, origen text, evidencia text)')
- c.execute("""update seguimiento set respuesta=(select substr(fecha,1,10) from respuesta_meta where respuesta_meta.id=seguimiento.id), nota='Respuesta recibida; contenido pendiente de revisión' where respuesta='' and envios!='[]' and nota like 'Respuesta pendiente de revisión:%' and exists(select 1 from respuesta_meta where respuesta_meta.id=seguimiento.id and origen='Automático' and fecha!='' and evidencia!='')""")
-
 def tracking():
  with db() as c:
   c.execute('create table if not exists seguimiento(id text primary key, envios text default "[]", respuesta text default "", nota text default "", bloqueado integer default 0)')
-  promote_received(c)
   return {i:(json.loads(e),r,n,b) for i,e,r,n,b in c.execute('select * from seguimiento')}
 LOCK=threading.RLock()
 def update(i,e,r,n,b):
@@ -214,6 +229,8 @@ def default_sender(session,chosen):
  return accounts[0]
 
 def send(i,d,draft=False,reminder=False):
+ if not OUTLOOK_AVAILABLE:
+  raise ValueError(OUTLOOK_REQUIRED)
  import pythoncom,win32com.client
  with LOCK:
   e,r,n,b=tracking().get(i,([], '', '',0))
@@ -281,29 +298,61 @@ def enviar():
    send(i,rows[i]);messages.append(i+': entregado a Outlook')
   except Exception as ex:messages.append(i+': '+str(ex))
  return home('\n'.join(messages))
+RECEIVED_LABELS = {
+ 'respuesta': 'Respuesta recibida, pendiente de revisión',
+ 'verificar': 'Remitente por verificar',
+ 'rebote': 'Rebote: revisar destinatarios',
+ 'automatico': 'Ausencia automática',
+}
+
+def ensure_response_tables(c):
+ c.execute('create table if not exists respuesta_meta(id text primary key, fecha text, origen text, evidencia text)')
+ c.execute('''create table if not exists correos_recibidos (
+  caso text not null, clave text not null, entrada text, internet text,
+  fecha text not null, remitente text not null, tipo text not null, evidencia text not null default '',
+  primary key (caso, clave), unique (caso, entrada), unique (caso, internet)
+ )''')
+
 def response_meta():
  with db() as c:
-  c.execute('create table if not exists respuesta_meta(id text primary key, fecha text, origen text, evidencia text)')
+  ensure_response_tables(c)
   return {i:(f,o,v) for i,f,o,v in c.execute('select * from respuesta_meta')}
-def set_meta(i,f,o,v):
- response_meta()
- with db() as c:c.execute('insert or replace into respuesta_meta values(?,?,?,?)',(i,f,o,v))
+
+def received_messages():
+ with db() as c:
+  ensure_response_tables(c)
+  messages={}
+  for i,date,sender,kind,evidence in c.execute('''
+    select caso,fecha,remitente,tipo,evidencia from correos_recibidos order by fecha,clave
+  '''):
+   messages.setdefault(i,[]).append(dict(fecha=date,remitente=sender,tipo=kind,evidencia=evidence))
+  return messages
+
 @app.post('/respuesta/<id>')
 def respuesta(id):
  d=dict(records()).get(id)
  if not d or key(d)!=request.form.get('cliente'):return 'Encargo incorrecto',400
  with LOCK:
-  e,r,n,b=tracking().get(id,([], '', '',0))
+  e,_,_,_=tracking().get(id,([], '', '',0))
   if not e:return 'Primero debe existir un envío',400
   try:f=datetime.date.fromisoformat(request.form.get('fecha',''))
   except ValueError:return 'Indique una fecha válida',400
   if f>datetime.date.today() or f<datetime.datetime.fromisoformat(e[0]['fecha']).date():return 'Fecha fuera del intervalo válido',400
-  old=response_meta().get(id,('','',''))
-  set_meta(id,f.isoformat(),'Manual' if not old[0] or old[0][:10]!=f.isoformat() else old[1],old[2])
-  update(id,e,f.isoformat(),n,b)
+  with db() as c:
+   ensure_response_tables(c)
+   c.execute('''insert into respuesta_meta (id,fecha,origen,evidencia) values (?,?,'Manual','')
+    on conflict(id) do update set fecha=excluded.fecha, origen=excluded.origen''',(id,f.isoformat()))
+   c.execute('update seguimiento set respuesta=? where id=?',(f.isoformat(),id))
  return redirect(url_for('seguimiento',cliente=key(d)))
-def status(e,r,n,b):
- return 'Respondida' if r else 'Recibida, por revisar' if 'Respuesta pendiente' in n else 'Revisar' if b else 'Sin respuesta' if e else 'Sin enviar'
+
+def status(e,r,n,b,messages):
+ if r:return 'Respondida'
+ kinds={message['tipo'] for message in messages}
+ if 'respuesta' in kinds:return RECEIVED_LABELS['respuesta']
+ if 'verificar' in kinds:return RECEIVED_LABELS['verificar']
+ if 'Respuesta pendiente' in n:return 'Recibida, por revisar'
+ if b:return 'Revisar'
+ return 'Sin respuesta' if e else 'Sin enviar'
 @app.get('/informe')
 def informe():
  from openpyxl.styles import Font, PatternFill, Alignment
@@ -311,11 +360,13 @@ def informe():
  w=Workbook();summary=w.active;summary.title='Resumen';s=w.create_sheet('Seguimiento');hist=w.create_sheet('Historial')
  summary.append(['Tipo','Total','Enviadas','Respondidas','Sin respuesta','Sin enviar','Tasa respuesta'])
  s.append(['Encargo','ID','Tipo','Tercero','Correo','Envío 1','Envío 2','Envío 3','Número de envíos','Fecha respuesta','Estado','Origen','Evidencia','Observación']);hist.append(['ID','Evento','Fecha','Origen','Evidencia'])
- tr=tracking();meta=response_meta();rows=[(i,d) for i,d in records() if key(d)==request.args.get('cliente')]
+ tr=tracking();meta=response_meta();messages=received_messages();rows=[(i,d) for i,d in records() if key(d)==request.args.get('cliente')]
  for i,d in rows:
-  e,r,n,b=tr.get(i,([], '', '',0));f,o,v=meta.get(i,(r,'Anterior' if r else '', ''));dates=[datetime.datetime.fromisoformat(x['fecha']) for x in e[:3]]+[None]*max(0,3-len(e));s.append([key(d),i,d['TIPO DE CARTA'],d['NombreTercero'],d['CorreoContacto'],*dates,len(e),datetime.date.fromisoformat(f[:10]) if f else None,status(e,r,n,b),o,v,n])
+  e,r,n,b=tr.get(i,([], '', '',0));_,o,v=meta.get(i,(r,'Anterior' if r else '', ''));dates=[datetime.datetime.fromisoformat(x['fecha']) for x in e[:3]]+[None]*max(0,3-len(e));s.append([key(d),i,d['TIPO DE CARTA'],d['NombreTercero'],d['CorreoContacto'],*dates,len(e),datetime.date.fromisoformat(r[:10]) if r else None,status(e,r,n,b,messages.get(i,())),o,v,n])
   for j,x in enumerate(e):hist.append([i,'Envío '+str(j+1),datetime.datetime.fromisoformat(x['fecha']),x.get('sender',''),x.get('evidencia','')])
-  if f:hist.append([i,'Respuesta',datetime.date.fromisoformat(f[:10]),o,v])
+  if r:hist.append([i,'Respuesta',datetime.date.fromisoformat(r[:10]),o,v])
+  for message in messages.get(i,()):
+   hist.append([i,RECEIVED_LABELS[message['tipo']],datetime.datetime.fromisoformat(message['fecha']),message['remitente'],message['evidencia']])
  for t in sorted(TYPES)+['TOTAL']:
   rr=[tr.get(i,([], '', '',0)) for i,d in rows if t=='TOTAL' or d['TIPO DE CARTA']==t];a=len(rr);b=sum(bool(x[0]) for x in rr);c=sum(bool(x[1]) for x in rr);summary.append([t,a,b,c,b-c,a-b,c/b if b else 0]);summary.cell(summary.max_row,7).number_format='0.0%'
  for sh in w:
@@ -328,26 +379,142 @@ def informe():
     if isinstance(c.value,datetime.datetime):c.number_format='dd/mm/yyyy hh:mm'
     elif isinstance(c.value,datetime.date):c.number_format='dd/mm/yyyy'
  o=BytesIO();w.save(o);o.seek(0);return send_file(o,download_name='Seguimiento.xlsx',as_attachment=True)
+def ensure_sync_history(c):
+ c.execute('''create table if not exists outlook_sync_cycles (
+  id integer primary key, cycle_id text not null unique, mode text not null,
+  started_at text not null, finished_at text not null, duration_ms real not null,
+  outcome text not null, counts text not null, error_count integer not null, errors text not null,
+  error_type text
+ )''')
+ c.execute('''create index if not exists outlook_sync_success
+  on outlook_sync_cycles (finished_at desc,id desc) where outcome='success' ''')
+ c.execute('create index if not exists outlook_sync_latest on outlook_sync_cycles (finished_at desc,id desc)')
+
+def save_sync_cycle(cycle):
+ with db() as c:
+  ensure_sync_history(c)
+  c.execute('''insert into outlook_sync_cycles
+   (cycle_id,mode,started_at,finished_at,duration_ms,outcome,counts,error_count,errors,error_type)
+   values (:cycle_id,:mode,:started_at,:finished_at,:duration_ms,:outcome,:counts,:error_count,:errors,:error_type)
+  ''',dict(cycle,counts=json.dumps(cycle['counts']),errors=json.dumps(cycle['errors'])))
+
+def sync_status(fallback):
+ if not OUTLOOK_AVAILABLE:return dict(available=False)
+
+ latest=None; last_success=None; first_attempt=None; history_unavailable=False
+ try:
+  with db() as c:
+   ensure_sync_history(c)
+   c.row_factory=sqlite3.Row
+   row=c.execute('''select finished_at,mode,outcome,counts,error_count,errors,error_type,
+    (select finished_at from outlook_sync_cycles where outcome='success' order by finished_at desc,id desc limit 1) as last_success
+    from outlook_sync_cycles order by finished_at desc,id desc limit 1''').fetchone()
+   if row:
+    latest=dict(row,counts=json.loads(row['counts']),errors=json.loads(row['errors']))
+    last_success=row['last_success']
+    if not last_success:first_attempt=c.execute('select min(started_at) from outlook_sync_cycles').fetchone()[0]
+ except sqlite3.Error as ex:
+  history_unavailable=True
+  log_event(TELEMETRY,'outlook.sync.history_unavailable',logging.ERROR,error_type=error_type(ex))
+
+ if fallback:
+  if not latest or fallback['finished_at']>=latest['finished_at']:latest=fallback
+  if fallback['outcome']=='success':last_success=max(last_success or '',fallback['finished_at'])
+  history_unavailable=True
+ now=utc_now()
+ if last_success:
+  reference=datetime.datetime.fromisoformat(last_success)
+  age_seconds=max(0,int((now-reference).total_seconds()))
+  age=f'{age_seconds//60} min {age_seconds%60} s'
+ else:
+  reference=min(OBSERVATION_STARTED_AT,datetime.datetime.fromisoformat(first_attempt)) if first_attempt else OBSERVATION_STARTED_AT
+  age=None
+ stale=(now-reference).total_seconds()>2*SYNC_INTERVAL_SECONDS if last_success or not history_unavailable else False
+ if latest:
+  latest=dict(latest,local_time=datetime.datetime.fromisoformat(latest['finished_at']).astimezone().strftime('%d/%m/%Y %H:%M:%S'))
+ return dict(available=True,latest=latest,age=age,stale=stale,history_unavailable=history_unavailable)
+
 @app.get('/seguimiento')
-def seguimiento(msg=''):
- if not msg and (BASE/'ultima_sincronizacion.txt').exists():msg=(BASE/'ultima_sincronizacion.txt').read_text(encoding='utf8')
+def seguimiento(sync_fallback=None):
  tr=tracking();allrows=records(); job_ids={key(d):i for i,d in jobs()}; clients=sorted(job_ids);k=request.values.get('cliente') or (clients[0] if len(clients)==1 else ''); rows=[(i,d,tr.get(i,([], '', '',0))) for i,d in allrows if key(d)==k]; signed=signed_ids(); stats=[len(rows),sum(bool(x[2][0]) for x in rows),sum(bool(x[2][1]) for x in rows),sum(bool(x[2][0]) and not x[2][1] for x in rows),sum(not x[2][0] for x in rows)]; by=[(t,*[sum(1 for i,d,(e,r,n,b) in rows if d['TIPO DE CARTA']==t and cond(e,r)) for cond in (lambda e,r:True,lambda e,r:bool(e),lambda e,r:bool(r),lambda e,r:bool(e) and not r,lambda e,r:not e)]) for t in sorted(TYPES)]
  by.append(('TOTAL',*stats))
- return render_template_string('''<meta charset="utf-8"><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{padding:25px}table{background:white;border-collapse:collapse;width:100%}td,th{padding:9px;border-bottom:1px solid #ddd}button{padding:9px}section{background:white;padding:20px;margin:15px 0}pre{white-space:pre-wrap}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión 7.3 · Flujo unificado · Gestión de confirmaciones externas</header><main><a href="/?cliente={{k|urlencode}}">Volver a cartas del encargo</a><h2>Seguimiento por encargo</h2><p>{% if edit_id %}<a href="{{url_for('editar',id=edit_id)}}">Editar encargo</a> · {% endif %} <a href="/seguimiento?cliente={{k|urlencode}}">Actualizar tablero</a></p><form><select name="cliente"><option value="">Seleccione encargo</option>{% for c in clients %}<option {% if c==k %}selected{% endif %}>{{c}}</option>{% endfor %}</select><button>Consultar</button></form><pre>{{msg}}</pre><section>{% for label,v in ziplabels %}<strong style="display:inline-block;margin:12px">{{label}}: {{v}}</strong>{% endfor %}<p>Tasa de respuesta: {{rate}}%</p><table><tr><th>Tipo</th><th>Total</th><th>Enviadas</th><th>Respondidas</th><th>Sin respuesta</th><th>Sin enviar</th></tr>{% for row in by %}<tr>{% for v in row %}<td>{{v}}</td>{% endfor %}</tr>{% endfor %}</table><a href="/informe?cliente={{k|urlencode}}">Exportar Excel</a></section>{% if k %}<section><form method="post" action="/sincronizar"><input type="hidden" name="cliente" value="{{k}}"><button>Sincronizar Outlook ahora</button></form><p>Sincronización automática cada cinco minutos mientras el aplicativo esté abierto. Las respuestas posibles suspenden recordatorios hasta revisión.</p></section><div style="overflow-x:auto"><table><tr><th>ID</th><th>Tipo</th><th>Tercero</th><th>Envío 1</th><th>Envío 2</th><th>Envío 3</th><th>Envíos</th><th>Fecha respuesta</th><th>Estado / acción</th><th>Observación</th></tr>{% for i,d,(e,r,n,b) in rows %}{% set f,o,v=meta.get(i,(r,'','')) %}<tr><td>{{i}}</td><td>{{d['TIPO DE CARTA']}}</td><td>{{d.NombreTercero}}</td>{% for j in range(3) %}<td>{{e[j].fecha|replace('T',' ') if e|length>j else '—'}}</td>{% endfor %}<td>{{e|length}}</td><td>{% if e %}<input form="r{{loop.index}}" type="date" name="fecha" value="{{f[:10]}}" required>{% else %}—{% endif %}</td><td>{{status(e,r,n,b)}}{% if e %}<form id="r{{loop.index}}" method="post" action="{{url_for('respuesta',id=i)}}"><input type="hidden" name="cliente" value="{{k}}"><button>{{'Actualizar fecha' if r else 'Marcar respondida'}}</button></form>{% endif %}<small>{{o}}</small></td><td>{{n|replace(v,'') if v else n}}{% if v %}<br><a href="{{url_for('evidence_file',id=i,name=v)}}">Consultar respuesta (.msg)</a>{% endif %}{% for x in e %}{% if x.evidencia %}<br><a href="{{url_for('evidence_file',id=i,name=x.evidencia)}}">Evidencia envío {{loop.index}}</a>{% endif %}{% endfor %}</td></tr>{% endfor %}</table></div>{% endif %}</main>''',rows=rows,meta=response_meta(),status=status,clients=clients,k=k,edit_id=job_ids.get(k),msg=msg,signed=signed,by=by,ziplabels=list(zip(['Total','Enviadas','Respondidas','Sin respuesta','Sin enviar'],stats)),rate=round(100*stats[2]/stats[1],1) if stats[1] else 0)
+ return render_template_string('''<meta charset="utf-8"><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{padding:25px}table{background:white;border-collapse:collapse;width:100%}td,th{padding:9px;border-bottom:1px solid #ddd}button{padding:9px}section{background:white;padding:20px;margin:15px 0}pre{white-space:pre-wrap}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión 7.3 · Flujo unificado · Gestión de confirmaciones externas</header><main><a href="/?cliente={{k|urlencode}}">Volver a cartas del encargo</a><h2>Seguimiento por encargo</h2><p>{% if edit_id %}<a href="{{url_for('editar',id=edit_id)}}">Editar encargo</a> · {% endif %} <a href="/seguimiento?cliente={{k|urlencode}}">Actualizar tablero</a></p><form><select name="cliente"><option value="">Seleccione encargo</option>{% for c in clients %}<option {% if c==k %}selected{% endif %}>{{c}}</option>{% endfor %}</select><button>Consultar</button></form>
+<section aria-label="Estado de sincronización">
+  <h2>Sincronización de Outlook</h2>
+  {% if sync.available %}
+    {% if k %}<form method="post" action="/sincronizar"><input type="hidden" name="cliente" value="{{k}}"><button>Sincronizar Outlook ahora</button></form>{% endif %}
+    <p>Sincronización automática cada cinco minutos mientras el aplicativo esté abierto. Las respuestas posibles suspenden recordatorios hasta revisión.</p>
+    {% if sync.history_unavailable %}<p role="status">No se pudo guardar o leer el historial de sincronización en SQLite.</p>{% endif %}
+    {% if sync.latest %}
+      <p>Último ciclo {{'manual' if sync.latest.mode=='manual' else 'automático'}} <strong>{{sync_outcomes[sync.latest.outcome]}}</strong> · {{sync.latest.local_time}}</p>
+      <p>Errores del último ciclo <strong>{{sync.latest.error_count}}</strong>{% if sync.latest.error_type %} · {{error_labels[sync.latest.error_type]}}{% endif %}</p>
+      {% if sync.latest.errors %}
+        <ul>{% for kind,count in sync.latest.errors.items() %}<li>{{sync_errors[kind]}} ({{count}})</li>{% endfor %}</ul>
+      {% endif %}
+      <details><summary>Conteos del último ciclo</summary><ul>
+        {% for kind,count in sync.latest.counts.items() %}<li>{{sync_counts[kind]}} ({{count}})</li>{% endfor %}
+      </ul></details>
+    {% else %}
+      <p>Aún no hay ciclos de sincronización registrados.</p>
+    {% endif %}
+    <p>{% if sync.age %}Último éxito hace {{sync.age}}.{% else %}Aún no hay sincronizaciones exitosas registradas.{% endif %}</p>
+    {% if sync.stale %}<p role="alert" style="background:#fff0cc;color:#6d4000;padding:10px"><strong>Sincronización obsoleta.</strong> Han pasado más de dos intervalos sin un ciclo exitoso.</p>{% endif %}
+  {% else %}
+    <p>La sincronización de Outlook no está disponible en esta plataforma.</p>
+  {% endif %}
+</section>
+<section>{% for label,v in ziplabels %}<strong style="display:inline-block;margin:12px">{{label}}: {{v}}</strong>{% endfor %}<p>Tasa de respuesta: {{rate}}%</p><table><tr><th>Tipo</th><th>Total</th><th>Enviadas</th><th>Respondidas</th><th>Sin respuesta</th><th>Sin enviar</th></tr>{% for row in by %}<tr>{% for v in row %}<td>{{v}}</td>{% endfor %}</tr>{% endfor %}</table><a href="/informe?cliente={{k|urlencode}}">Exportar Excel</a></section>{% if k %}<div style="overflow-x:auto"><table><tr><th>ID</th><th>Tipo</th><th>Tercero</th><th>Envío 1</th><th>Envío 2</th><th>Envío 3</th><th>Envíos</th><th>Fecha respuesta</th><th>Estado / acción</th><th>Observación</th></tr>{% for i,d,(e,r,n,b) in rows %}{% set f,o,v=meta.get(i,(r,'','')) %}
+    {% set messages=received.get(i,()) %}
+    {% set suggested=messages|selectattr('tipo','equalto','respuesta')|selectattr('evidencia')|first|default(none) %}
+    <tr><td>{{i}}</td><td>{{d['TIPO DE CARTA']}}</td><td>{{d.NombreTercero}}</td>{% for j in range(3) %}<td>{{e[j].fecha|replace('T',' ') if e|length>j else '—'}}</td>{% endfor %}<td>{{e|length}}</td><td>{% if e %}<input form="r{{loop.index}}" type="date" name="fecha" value="{{r or (suggested.fecha[:10] if suggested else '')}}" required>{% else %}—{% endif %}</td><td>{{status(e,r,n,b,messages)}}{% if e %}<form id="r{{loop.index}}" method="post" action="{{url_for('respuesta',id=i)}}"><input type="hidden" name="cliente" value="{{k}}"><button>{{'Actualizar fecha' if r else 'Marcar respondida'}}</button></form>{% endif %}<small>{{o}}</small></td>
+    <td>{{n|replace(v,'') if v else n}}
+    {% if v %}<br>{{f|replace('T',' ')}} · Remitente sin registrar · <a href="{{url_for('evidence_file',id=i,name=v)}}">Consultar respuesta anterior (.msg)</a>{% endif %}
+    {% if messages %}
+    <ul>
+      {% for message in messages %}
+      <li>{{received_labels[message.tipo]}} · {{message.fecha|replace('T',' ')}} · {{message.remitente}}
+        {% if message.evidencia %}
+        · <a href="{{url_for('evidence_file',id=i,name=message.evidencia)}}">Consultar correo (.msg)</a>
+        {% else %}
+        · Evidencia pendiente de archivo
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% for x in e %}{% if x.evidencia %}<br><a href="{{url_for('evidence_file',id=i,name=x.evidencia)}}">Evidencia envío {{loop.index}}</a>{% endif %}{% endfor %}</td></tr>{% endfor %}</table></div>{% endif %}</main>''',rows=rows,meta=response_meta(),received=received_messages(),received_labels=RECEIVED_LABELS,status=status,clients=clients,k=k,edit_id=job_ids.get(k),sync=sync_status(sync_fallback),sync_outcomes={'success':'Éxito','partial':'Parcial','failure':'Fallo'},sync_counts=SYNC_COUNTS,sync_errors=SYNC_ERRORS,error_labels=ERROR_LABELS,signed=signed,by=by,ziplabels=list(zip(['Total','Enviadas','Respondidas','Sin respuesta','Sin enviar'],stats)),rate=round(100*stats[2]/stats[1],1) if stats[1] else 0)
 @app.get('/evidencia/<id>/<name>')
 def evidence_file(id,name):
  if id not in dict(records()) or Path(name).name!=name:return 'No encontrado',404
  e,r,n,b=tracking().get(id,([], '', '',0))
- if name not in ({x.get('evidencia') for x in e}|{response_meta().get(id,('','',''))[2]}):return 'No encontrado',404
+ if name not in ({x.get('evidencia') for x in e}|{response_meta().get(id,('','',''))[2]}):
+  with db() as c:
+   if not c.execute('select 1 from correos_recibidos where caso=? and evidencia=?',(id,name)).fetchone():
+    return 'No encontrado',404
  f=BASE/'evidencias'/id/name
  if not f.is_file():return 'Evidencia no disponible. Copie la carpeta evidencias anterior.',404
  return send_file(f,as_attachment=True,download_name=name)
 
-def archive(mail,i,kind):
- folder=BASE/'evidencias'/i;folder.mkdir(parents=True,exist_ok=True)
- token=uuid.uuid4().hex; target=folder/(kind+'_'+token+'.msg');mail.SaveAs(str(target),3)
- for j in range(1,mail.Attachments.Count+1) if kind!='salida' else ():
-  a=mail.Attachments.Item(j);name=re.sub(r'[^\w. -]','_',str(a.FileName));a.SaveAsFile(str(folder/(token+'_'+str(j)+'_'+name)))
+def archive(mail,i,kind,token=None):
+ folder=BASE/'evidencias'/i
+ folder.mkdir(parents=True,exist_ok=True)
+ token=token or uuid.uuid4().hex
+ target=folder/f'{kind}_{token}.msg'
+ if target.is_file():return target.name
+ with tempfile.TemporaryDirectory(dir=folder) as staging:
+  staged_message=Path(staging)/target.name
+  mail.SaveAs(str(staged_message),3)
+  attachments=[]
+  for j in range(1,mail.Attachments.Count+1) if kind!='salida' else ():
+   attachment=mail.Attachments.Item(j)
+   name=re.sub(r'[^\w. -]','_',str(attachment.FileName)).rstrip(' .') or 'adjunto'
+   staged_attachment=Path(staging)/f'{token}_{j}_{name}'
+   attachment.SaveAsFile(str(staged_attachment))
+   attachments.append(staged_attachment)
+  for attachment in attachments:
+   attachment.replace(folder/attachment.name)
+  # The .msg is only published after all of its attachments are in place.
+  staged_message.replace(target)
  return target.name
 
 def due(e,now):
@@ -358,22 +525,98 @@ def local_datetime(value):
  # Preserve wall time, matching PowerShell and the local SQLite timestamps.
  return value.replace(tzinfo=None)
 
-def sync_outlook():
+def outlook_optional(read):
+ # Some item types, stores, and address entries do not expose these COM properties.
+ try:return read()
+ except Exception:return None
+
+def mapi_text(item,tag):
+ for text_type in ('001F','001E'):
+  value=outlook_optional(lambda: item.PropertyAccessor.GetProperty(f'http://schemas.microsoft.com/mapi/proptag/{tag}{text_type}'))
+  if value and str(value).strip():return str(value).strip()
+ return ''
+
+def normalize_smtp(address):
+ address=str(address or '').strip().casefold().removeprefix('smtp:').strip()
+ return address if re.fullmatch(r'[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+',address) else ''
+
+def sender_smtp(mail,raw_address):
+ address_type=str(outlook_optional(lambda: mail.SenderEmailType) or '').upper()
+ if address_type=='EX':
+  entry=outlook_optional(lambda: mail.Sender)
+  address=normalize_smtp(outlook_optional(lambda: entry.GetExchangeUser().PrimarySmtpAddress))
+  address=address or normalize_smtp(outlook_optional(lambda: entry.GetExchangeDistributionList().PrimarySmtpAddress))
+  address=address or normalize_smtp(mapi_text(entry,'0x39FE'))
+ else:
+  address=normalize_smtp(raw_address)
+ return address or normalize_smtp(mapi_text(mail,'0x5D01'))
+
+def archive_received(mail,case_id,received,expected,bounce,automatic,store_id):
+ entry_id=str(outlook_optional(lambda: mail.EntryID) or '').strip()
+ entry_key=f'{store_id}:{entry_id}' if entry_id else None
+ internet_id=mapi_text(mail,'0x1035')
+ raw_sender=str(outlook_optional(lambda: mail.SenderEmailAddress) or '').strip()
+ smtp=sender_smtp(mail,raw_sender)
+ sender=smtp or raw_sender or str(outlook_optional(lambda: mail.SenderName) or '').strip() or 'Remitente sin registrar'
+ # The Internet ID survives folder moves. Include the sender so matching IDs from different senders are distinct.
+ internet_key=json.dumps((internet_id,raw_sender.casefold() or smtp)) if internet_id else None
+ if not internet_key and not entry_key:
+  raise ValueError('Outlook no proporcionó un identificador para el mensaje.')
+
+ if bounce:kind='rebote'
+ elif automatic:kind='automatico'
+ elif smtp and smtp==normalize_smtp(expected):kind='respuesta'
+ else:kind='verificar'
+
+ with db() as c:
+  if entry_id and c.execute('select 1 from correos_vistos where id=?',(entry_id,)).fetchone():return False
+  c.execute('''insert or ignore into correos_recibidos (caso,clave,entrada,internet,fecha,remitente,tipo)
+   values (?,?,?,?,?,?,?)''',(case_id,uuid.uuid4().hex,entry_key,internet_key,received.isoformat(timespec='seconds'),sender,kind))
+  token,kind,evidence,saved_entry,saved_internet=c.execute('''
+   select clave,tipo,evidencia,entrada,internet from correos_recibidos
+   where caso=? and (entrada=? or internet=?) order by entrada=? desc limit 1
+  ''',(case_id,entry_key,internet_key,entry_key)).fetchone()
+  if (entry_key and not saved_entry) or (internet_key and not saved_internet):
+   c.execute('''update or ignore correos_recibidos set entrada=coalesce(entrada,?), internet=coalesce(internet,?)
+    where caso=? and clave=?''',(entry_key,internet_key,case_id,token))
+  if kind!='automatico':
+   c.execute("update seguimiento set bloqueado=1 where id=? and respuesta='' and bloqueado=0",(case_id,))
+ if evidence:return False
+
+ # Keep the detection and reminder hold even if a file needs to be retried.
+ evidence=archive(mail,case_id,kind,token)
+ with db() as c:
+  c.execute('update correos_recibidos set evidencia=? where caso=? and clave=?',(evidence,case_id,token))
+ return True
+
+def sync_outlook(diagnostics=None):
+ if not OUTLOOK_AVAILABLE:
+  raise ValueError(OUTLOOK_REQUIRED)
+ show_details=diagnostics is None
+ diagnostics=diagnostics or SyncDiagnostics()
+ counts=diagnostics.counts
+ details=[]
+
+ def record_error(category,description,error=None):
+  diagnostics.errors[category]+=1
+  if show_details:
+   details.append(description+': '+str(error) if error is not None else description)
+
  import pythoncom,win32com.client
  pythoncom.CoInitialize()
  try:
   with LOCK:
-   errors=[]; recovered=0; responses=0; scanned=0; received_scanned=0; matched=0; discarded_dates=0; archived_sent=0; tr=tracking(); rows=dict(records()); pending={i:(e,r,n,b) for i,(e,r,n,b) in tr.items() if e and not r and i in rows}
+   tr=tracking(); rows=dict(records())
    session=win32com.client.Dispatch('Outlook.Application').Session
    # Scan inbox of the actual sending account, including subfolders.
    accounts={str(a.SmtpAddress).strip().lower():a for a in session.Accounts if a is not None and a.SmtpAddress}
    # Recover manually sent drafts using exact subject and recipient from Sent Items.
    for sender,account in accounts.items():
     try:items=account.DeliveryStore.GetDefaultFolder(5).Items;items.Sort('[SentOn]',True)
-    except Exception as ex:errors.append(sender+': '+str(ex));continue
+    except Exception as ex:record_error('sent_folder',sender,ex);continue
     for m in items:
      try:
-      sent=local_datetime(m.SentOn);scanned+=1
+      sent=local_datetime(m.SentOn);counts['sent_scanned']+=1
       if sent<datetime.datetime.now()-datetime.timedelta(days=90):break
       subject=str(m.Subject or '')
       i=subject.split(' | ')[0];d=rows.get(i)
@@ -394,91 +637,109 @@ def sync_outlook():
       evidence=archive(m,i,'enviado_recuperado')
       e,r,n,b=tracking().get(i,([], '', '',0))
       if not e:
-       update(i,[{'fecha':sent.isoformat(timespec='seconds'),'sender':sender,'evidencia':evidence}],r,'Envío recuperado: '+evidence,0);recovered+=1
+       update(i,[{'fecha':sent.isoformat(timespec='seconds'),'sender':sender,'evidencia':evidence}],r,'Envío recuperado: '+evidence,0);counts['sent_recovered']+=1
       else:
        candidates=[x for x in e if not x.get('evidencia') and abs((datetime.datetime.fromisoformat(x['fecha'])-sent).total_seconds())<600]
        if candidates:
-        x=min(candidates,key=lambda x:abs((datetime.datetime.fromisoformat(x['fecha'])-sent).total_seconds()));x['evidencia']=evidence;x['fecha']=sent.isoformat(timespec='seconds');archived_sent+=1;update(i,e,r,n if b or r else 'Evidencia de envío archivada',b)
+        x=min(candidates,key=lambda x:abs((datetime.datetime.fromisoformat(x['fecha'])-sent).total_seconds()));x['evidencia']=evidence;x['fecha']=sent.isoformat(timespec='seconds');counts['sent_archived']+=1;update(i,e,r,n if b or r else 'Evidencia de envío archivada',b)
       with db() as c:c.execute('insert or ignore into enviados_archivados values(?)',(str(m.EntryID),))
-     except Exception as ex:errors.append('Elementos enviados: '+str(ex));continue
-   tr=tracking();pending={i:(e,r,n,b) for i,(e,r,n,b) in tr.items() if e and not r and i in rows}
-   with db() as c:c.execute('create table if not exists correos_vistos (id text primary key)')
-   def scan(folder,ids):
-    nonlocal responses, received_scanned, matched, discarded_dates
+     except Exception as ex:record_error('sent_item','Elementos enviados',ex);continue
+   by_sender={}
+   for i,(e,r,n,b) in tracking().items():
+    if not e or i not in rows:continue
+    first_sent=datetime.datetime.fromisoformat(e[0]['fecha'])
+    for sender in {str(sent['sender']).strip().lower() for sent in e}:
+     by_sender.setdefault(sender,{})[i]=first_sent
+   with db() as c:
+    ensure_response_tables(c)
+    c.execute('create table if not exists correos_vistos (id text primary key)')
+
+   def scan(folder,first_sent,patterns):
     items=folder.Items;items.Sort('[ReceivedTime]',True)
-    earliest=min(datetime.datetime.fromisoformat(pending[i][0][0]['fecha']) for i in ids)
+    earliest=min(first_sent.values())
+    store_id=str(outlook_optional(lambda: folder.StoreID) or '')
     for pos in range(1,items.Count+1):
      try:
-      m=items.Item(pos);received_scanned+=1;subject=str(m.Subject or '');cls=str(m.MessageClass or '');mid=str(m.EntryID)
-      matches=[i for i in ids if re.search(r'(?<![\w-])'+re.escape(i)+r'(?![\w-])',subject,re.I)]
+      m=items.Item(pos);counts['received_scanned']+=1;subject=str(m.Subject or '')
+      matches=[i for i,pattern in patterns.items() if pattern.search(subject)]
       if not matches:
        try:
         if local_datetime(m.ReceivedTime)<earliest:break
        except Exception:pass
        continue
       if len(matches)!=1:continue
-      matched+=1
-      i=matches[0];e,r,n,b=tracking()[i]
-      if r:continue
+      counts['subject_matched']+=1
+      i=matches[0];cls=str(m.MessageClass or '')
       bounce=cls.upper().startswith('REPORT.') or bool(re.search(r'undeliverable|no se (?:pudo|puede) entregar|delivery failure',subject,re.I))
       auto=bool(re.search(r'out of office|automatic reply|respuesta autom[aá]tica|fuera de oficina',subject,re.I)) or 'OOF' in cls.upper()
       try:received=local_datetime(m.ReceivedTime)
       except Exception:
        if not bounce:raise
        received=local_datetime(m.CreationTime)
-      if received<datetime.datetime.fromisoformat(e[0]['fecha']):
-       discarded_dates+=1;continue
-      with db() as c:
-       if c.execute('select 1 from correos_vistos where id=?',(mid,)).fetchone():continue
-      # Preserve detection even if saving the MSG or an attachment fails.
-      old=response_meta().get(i,('','',''))
-      if not bounce and not auto:
-       if not old[0] or received.isoformat()<old[0]:set_meta(i,received.isoformat(timespec='seconds'),'Automático','')
-       update(i,e,r,'Respuesta pendiente de revisión: evidencia pendiente de archivo',1)
-      elif bounce and not old[0]:update(i,e,r,'Rebote: revisar destinatarios',1)
-      try:evidence=archive(m,i,'rebote' if bounce else 'automatico' if auto else 'respuesta_posible')
+      if received<first_sent[i]:
+       counts['discarded_by_date']+=1;continue
+      try:
+       if archive_received(m,i,received,rows[i].get('CorreoContacto'),bounce,auto,store_id):counts['received_archived']+=1
       except Exception as ex:
-       errors.append(i+' archivo: '+str(ex));continue
-      if not bounce and not auto:
-       old=response_meta().get(i,('','',''))
-       if old[0]==received.isoformat(timespec='seconds'):set_meta(i,old[0],'Automático',evidence)
-       update(i,e,received.date().isoformat(),'Respuesta recibida; contenido pendiente de revisión',1);responses+=1
-      elif bounce:
-       if not response_meta().get(i,('','',''))[0]:update(i,e,r,'Rebote: '+evidence,1)
-       responses+=1
-      with db() as c:c.execute('insert or ignore into correos_vistos values(?)',(mid,))
-     except Exception as ex:errors.append('Bandeja elemento '+str(pos)+': '+str(ex));continue
+       record_error('incoming_evidence',i+' archivo',ex);continue
+     except Exception as ex:record_error('inbox_item','Bandeja elemento '+str(pos),ex);continue
     for sub in folder.Folders:
-     try:scan(sub,ids)
-     except Exception as ex:errors.append('Subcarpeta: '+str(ex))
-   for sender in {str(v[0][-1]['sender']).strip().lower() for v in pending.values()}:
-    if sender not in accounts:errors.append('Cuenta original no disponible: '+sender);continue
-    try:scan(accounts[sender].DeliveryStore.GetDefaultFolder(6),[i for i,v in pending.items() if str(v[0][-1]['sender']).strip().lower()==sender])
-    except Exception as ex:errors.append('Bandeja '+sender+': '+str(ex))
+     try:scan(sub,first_sent,patterns)
+     except Exception as ex:record_error('inbox_subfolder','Subcarpeta',ex)
+   for sender,first_sent in by_sender.items():
+    if sender not in accounts:record_error('account_unavailable','Cuenta original no disponible: '+sender);continue
+    patterns={i:re.compile(r'(?<![\w-])'+re.escape(i)+r'(?![\w-])',re.I) for i in first_sent}
+    try:scan(accounts[sender].DeliveryStore.GetDefaultFolder(6),first_sent,patterns)
+    except Exception as ex:record_error('inbox','Bandeja '+sender,ex)
    for i,(e,r,n,b) in tracking().items():
-    if not errors and i in rows and not r and not b and all(x.get('evidencia') for x in e) and due(e,datetime.datetime.now()):
+    if not diagnostics.errors and i in rows and not r and not b and all(x.get('evidencia') for x in e) and due(e,datetime.datetime.now()):
      try:send(i,rows[i],reminder=True)
-     except Exception as ex:errors.append(i+': '+str(ex))
-   return f'Sincronización: {datetime.datetime.now():%d/%m/%Y %H:%M:%S} | Correos enviados examinados: {scanned} | Envíos recuperados: {recovered} | Evidencias de envío asociadas: {archived_sent} | Correos recibidos examinados: {received_scanned} | Coincidencias por ID: {matched} | Descartados por fecha: {discarded_dates} | Respuestas o rebotes detectados: {responses} | Errores: {len(errors)}'+'\n'+'\n'.join(errors[:20])
+     except Exception as ex:record_error('reminder',i,ex)
+   summary=[f'Sincronización: {datetime.datetime.now():%d/%m/%Y %H:%M:%S}']
+   summary.extend(f'{label}: {counts[name]}' for name,label in SYNC_COUNTS.items())
+   summary.append(f'Errores: {sum(diagnostics.errors.values())}')
+   return ' | '.join(summary)+'\n'+'\n'.join(details[:20])
  finally:pythoncom.CoUninitialize()
+
+def run_outlook_cycle(mode):
+ diagnostics=SyncDiagnostics()
+ start=time.perf_counter()
+ cycle=dict(cycle_id=uuid.uuid4().hex, mode=mode, started_at=utc_now().isoformat(timespec='milliseconds'))
+ log_event(TELEMETRY,'outlook.sync.started',**cycle)
+ failure_type=None
+ try:
+  sync_outlook(diagnostics)
+  outcome='partial' if diagnostics.errors else 'success'
+ except Exception as ex:
+  outcome='failure'
+  failure_type=error_type(ex)
+  diagnostics.errors['sync' if OUTLOOK_AVAILABLE else 'outlook_unavailable']+=1
+ cycle.update(
+  finished_at=utc_now().isoformat(timespec='milliseconds'),duration_ms=duration_ms(start),outcome=outcome,
+  counts={name:diagnostics.counts[name] for name in SYNC_COUNTS},
+  error_count=sum(diagnostics.errors.values()),errors={name:diagnostics.errors[name] for name in SYNC_ERRORS if diagnostics.errors[name]},
+  error_type=failure_type,
+ )
+ level={'success':logging.INFO,'partial':logging.WARNING,'failure':logging.ERROR}[outcome]
+ log_event(TELEMETRY,'outlook.sync.completed',level,**cycle)
+ try:
+  save_sync_cycle(cycle)
+  cycle['persisted']=True
+ except sqlite3.Error as ex:
+  cycle['persisted']=False
+  log_event(TELEMETRY,'outlook.sync.persistence_failed',logging.ERROR,cycle_id=cycle['cycle_id'],mode=mode,error_type=error_type(ex))
+ return cycle
 
 @app.post('/sincronizar')
 def sincronizar():
- try:
-  result=sync_outlook();(BASE/'ultima_sincronizacion.txt').write_text(result,encoding='utf8');return seguimiento(result)
- except Exception as ex:return seguimiento('Error de sincronización: '+str(ex))
+ cycle=run_outlook_cycle('manual')
+ return seguimiento(None if cycle['persisted'] else cycle)
 
 def worker():
  while True:
-  try:
-   result=sync_outlook()
-   (BASE/'ultima_sincronizacion.txt').write_text(result,encoding='utf8')
-  except Exception as ex:
-   (BASE/'ultima_sincronizacion.txt').write_text('Error de sincronización: '+str(ex),encoding='utf8')
-   with (BASE/'seguimiento.log').open('a',encoding='utf8') as f:f.write(datetime.datetime.now().isoformat()+' '+str(ex)+'\n')
-  time.sleep(300)
+  run_outlook_cycle('automatic')
+  time.sleep(SYNC_INTERVAL_SECONDS)
 
 if __name__=='__main__':
- import sys
- if sys.platform=='win32':threading.Thread(target=worker,daemon=True).start()
+ if OUTLOOK_AVAILABLE:threading.Thread(target=worker,daemon=True).start()
  app.run(host='127.0.0.1',port=5050,debug=False)

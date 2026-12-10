@@ -1,10 +1,13 @@
 .venv/
+.venv-mac/
 __pycache__/
 *.py[cod]
 .env
 .env.*
 /evidencias/
 /ultima_sincronizacion.txt
+/seguimiento.log
+/telemetria.jsonl*
 *.sqlite
 *.sqlite-*
 *.msg
