@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+/evidencias/
+/ultima_sincronizacion.txt
+*.sqlite
+*.sqlite-*
+*.msg
+/static/Capitulo_27.pdf
