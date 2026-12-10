@@ -6,6 +6,8 @@ __pycache__/
 .env.*
 /evidencias/
 /ultima_sincronizacion.txt
+/seguimiento.log
+/telemetria.jsonl*
 *.sqlite
 *.sqlite-*
 *.msg
