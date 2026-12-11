@@ -4,7 +4,6 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.worksheet.datavalidation import DataValidation
 from lxml import etree as E
 from contextlib import closing, contextmanager
-from copy import deepcopy
 from pathlib import Path
 from io import BytesIO
 import zipfile,re,uuid,datetime,sqlite3,json,sys
@@ -54,33 +53,9 @@ def required(path):
  with zipfile.ZipFile(path) as z:
   return {m for n in z.namelist() if re.match(r'word/(document|header\d+|footer\d+)\.xml$',n) for p,ts in fields(E.fromstring(z.read(n))) for m in re.findall(r'\[([^\]]+)\]',''.join(t.text or '' for t in ts)) if m!='s'}
 
-def add_letter_reference(xml,identifier):
- body=xml.find('w:body',NS)
- paragraphs=body.findall('w:p',NS)
- if any('[_IdCircularizacion]' in ''.join(t.text or '' for t in texts) for _,texts in fields(xml)):return
- namespace='{'+NS['w']+'}'
- anchor=next((p for p in paragraphs if '[FechaEmision]' in ''.join(p.xpath('.//w:t/text()',namespaces=NS))),None)
- paragraph=None
- if anchor is not None:
-  # Reuse a blank paragraph next to the date to keep the template's spacing.
-  for sibling in (anchor.getnext(),anchor.getprevious()):
-   if sibling is None or sibling.tag!=namespace+'p':continue
-   if ''.join(sibling.xpath('.//w:t/text()',namespaces=NS)).strip():continue
-   if sibling.xpath('.//w:br|.//w:drawing|.//w:pict|.//w:object|./w:pPr/w:sectPr|./w:pPr/w:pageBreakBefore',namespaces=NS):continue
-   paragraph=sibling
-   break
- if paragraph is None:
-  paragraph=E.Element(namespace+'p')
-  if anchor is None:body.insert(0,paragraph)
-  else:anchor.addnext(paragraph)
- run=E.SubElement(paragraph,namespace+'r')
- if anchor is not None:
-  properties=anchor.find('w:r/w:rPr',NS)
-  if properties is not None:run.append(deepcopy(properties))
- E.SubElement(run,namespace+'t').text=f'ID de circularización {identifier}'
-
 def generate(d):
  d=dict(d); d['NombreTercero']=d['NombreTercero'].upper(); d['NombreContacto']=d.get('NombreContacto','').upper(); path=TYPES[d['TIPO DE CARTA']]; out=BytesIO()
+ d['_IdCircularizacion']=''
  for h in COMMON:
   if h.startswith('Fecha') and d.get(h):d[h]=longdate(d[h])
  with zipfile.ZipFile(path) as src,zipfile.ZipFile(out,'w') as dst:
@@ -88,8 +63,6 @@ def generate(d):
    data=src.read(item.filename)
    if re.match(r'word/(document|header\d+|footer\d+)\.xml$',item.filename):
     xml=E.fromstring(data)
-    if item.filename=='word/document.xml' and d.get('_IdCircularizacion'):
-     add_letter_reference(xml,d['_IdCircularizacion'])
     for p,ts in fields(xml):
      original=''.join(t.text or '' for t in ts)
      pos=0; spans=[]
@@ -216,17 +189,21 @@ def consolidado():
  sh.freeze_panes='A2';sh.auto_filter.ref=sh.dimensions;out=BytesIO();w.save(out);out.seek(0);return send_file(out,download_name='Consolidado.xlsx',as_attachment=True)
 @app.get('/base')
 def base():return send_file(BASE/'Base de datos confirmaciones.xlsx',as_attachment=True)
+def letter_filename(identifier, third_party):
+ name=re.sub(r'[^\w-]+','_',third_party)[:70].strip('_-') or 'Tercero'
+ return f'{name}_{identifier}.docx'
+
 @app.get('/carta/<id>')
 def carta(id):
  d=dict(records()).get(id)
  if not d:return 'No encontrado',404
- return send_file(generate(dict(d,_IdCircularizacion=id)),download_name=id+'.docx',as_attachment=True)
+ return send_file(generate(d),download_name=letter_filename(id,d['NombreTercero']),as_attachment=True)
 @app.get('/lote')
 def lote():
  c=request.args.get('cliente',''); out=BytesIO()
  with zipfile.ZipFile(out,'w') as z:
   for i,d in records():
-   if c and key(d)==c:z.writestr(d['TIPO DE CARTA']+'_'+re.sub(r'[^\w.-]','_',d['NombreTercero'])[:70]+'_'+i+'.docx',generate(dict(d,_IdCircularizacion=i)).read())
+   if c and key(d)==c:z.writestr(d['TIPO DE CARTA']+'_'+letter_filename(i,d['NombreTercero']),generate(d).read())
  out.seek(0);return send_file(out,download_name='Cartas.zip',as_attachment=True)
 LABELS=dict(zip(COMMON,['Razón social','Sigla de la compañía auditada','NIT','Ciudad','Representante legal','Cargo del firmante','Correo del cliente para firma','Correo del asistente','Correo del senior','Cuenta Outlook remitente','Fecha de corte','Inicio del período','Fin del período','Año auditado','Fecha de emisión','Fecha límite de respuesta']))
 def signed_ids():

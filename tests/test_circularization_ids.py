@@ -14,6 +14,7 @@ from zipfile import ZipFile
 
 from lxml import etree
 from openpyxl import Workbook, load_workbook
+from werkzeug.http import parse_options_header
 
 import app as project
 from browser_security import CSRF_FIELD
@@ -32,11 +33,12 @@ class CircularizationIdTests(unittest.TestCase):
         self.client = project.app.test_client()
         self.token = form_token(self.client.get('/').get_data(as_text=True))
 
-    def job_fields(self, code='SMR', cutoff='2026-12-31', name='Empresa de prueba', nit='0001'):
+    def job_fields(self, code='SMR', cutoff='2026-12-31', name='Empresa de prueba', nit='0001', emission=None):
         data = {field: cutoff if field.startswith('Fecha') else 'Dato de prueba' for field in project.COMMON}
         data.update(SiglaCompaniaAuditada=code, NombreCompaniaAuditada=name, NitCompaniaAuditada=nit,
                     PeriodoAuditado='2025', DestinatarioCliente='firma@example.test', CorreoRemitente='auditoria@example.test',
-                    CorreoAsistenteAuditoria='asistente@example.test', CorreoSeniorAuditoria='senior@example.test')
+                    CorreoAsistenteAuditoria='asistente@example.test', CorreoSeniorAuditoria='senior@example.test',
+                    FechaEmision=emission or cutoff)
         return data
 
     def create_job(self, **fields):
@@ -162,19 +164,34 @@ class CircularizationIdTests(unittest.TestCase):
             self.assertEqual(list(executor.map(upload, ['Banco 1', 'Banco 2'])), [302, 302])
         self.assertEqual(self.ids(), {'BAN-SMR-202612-001', 'BAN-SMR-202612-002'})
 
-    def test_id_se_usa_en_word_pdf_asunto_e_informes(self):
-        job_id, job = self.create_job()
-        self.assertEqual(self.import_rows(job_id, [('PROVEEDORES', 'Proveedor de prueba', '')]).status_code, 302)
-        case_id = 'CXP-SMR-202612-001'
+    def test_id_se_usa_en_nombre_word_pdf_asunto_e_informes(self):
+        job_id, job = self.create_job(cutoff='2026-11-30', emission='2026-12-11')
+        self.assertEqual(self.import_rows(job_id, [('ABOGADOS', 'Pérez & Asociados', '')]).status_code, 302)
+        case_id = 'ABO-SMR-202611-001'
+        filename = f'Pérez_Asociados_{case_id}.docx'
         with self.client.get(f'/carta/{case_id}') as letter:
-            self.assertIn(case_id + '.docx', letter.headers['Content-Disposition'])
+            self.assertEqual(letter.status_code, 200)
+            _, disposition = parse_options_header(letter.headers['Content-Disposition'])
+            self.assertEqual(disposition['filename'], filename)
+            individual = letter.data
             with ZipFile(BytesIO(letter.data)) as docx:
-                document = etree.fromstring(docx.read('word/document.xml'))
-                self.assertIn(f'ID de circularización {case_id}', document.xpath('//w:t/text()', namespaces=project.NS))
+                for name in docx.namelist():
+                    if name.startswith(('word/document.xml', 'word/header', 'word/footer')) and name.endswith('.xml'):
+                        document = etree.fromstring(docx.read(name))
+                        content = ''.join(document.xpath('//w:t/text()', namespaces=project.NS))
+                        self.assertNotIn(case_id, content)
+                        self.assertNotIn('ID de circularización', content)
+                        if name == 'word/document.xml':
+                            self.assertIn('11 de diciembre de 2026', content)
+        with self.client.get('/lote', query_string={'cliente': project.key(job)}) as lote:
+            self.assertEqual(lote.status_code, 200)
+            with ZipFile(BytesIO(lote.data)) as archive:
+                self.assertEqual(archive.namelist(), [f'ABOGADOS_{filename}'])
+                self.assertEqual(archive.read(f'ABOGADOS_{filename}'), individual)
 
         pdf = b'%PDF-1.4\nPDF ficticio\n%%EOF'
         response = self.client.post('/masivos', data={CSRF_FIELD: self.token, 'cliente': project.key(job),
-                                                       'pdfs': (BytesIO(pdf), f'PROVEEDORES_Proveedor_{case_id}.pdf')})
+                                                       'pdfs': (BytesIO(pdf), Path(filename).with_suffix('.pdf').name)})
         self.assertIn('PDF cargados correctamente: 1', response.get_data(as_text=True))
         with self.client.get(f'/firmada/{case_id}') as saved:
             self.assertEqual(saved.data, pdf)
