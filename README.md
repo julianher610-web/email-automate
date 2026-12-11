@@ -25,8 +25,8 @@ Aplicación local para gestionar confirmaciones externas de auditoría. Reúne e
 
 ## Guía de uso
 
-1. **Crea y selecciona el encargo.** Completa los datos de la entidad, el equipo auditor y las fechas. Para el envío en Windows, indica la cuenta de Outlook que se usará como remitente.
-2. **Importa los terceros.** En **Importar terceros**, descarga el **Excel simplificado**, completa la hoja `Terceros` y cárgala con **Validar e importar**. Conserva el nombre de la hoja y los encabezados. Si dejas el ID vacío, la aplicación lo genera. Si aparecen errores por fila, corrígelos en Excel y vuelve a cargar el archivo.
+1. **Crea y selecciona el encargo.** Completa los datos de la entidad, la sigla de la compañía auditada, el equipo auditor y las fechas. Para el envío en Windows, indica la cuenta de Outlook que se usará como remitente. Si el encargo ya existía, puedes completar la sigla en **Editar encargo**.
+2. **Importa los terceros.** En **Importar terceros**, descarga el **Excel simplificado**, completa la hoja `Terceros` y cárgala con **Validar e importar**. Conserva el nombre de la hoja y los encabezados. Deja vacío el ID para que se genere como `CXP-SMR-202612-001`, con el tipo de carta, la sigla, el año y mes de corte, y un consecutivo. Las siguientes importaciones continúan la serie y los IDs existentes se conservan. Si aparecen errores por fila, corrígelos en Excel y vuelve a cargar el archivo.
 3. **Genera y firma las cartas.** Descarga el Word de cada fila o usa **Descargar cartas Word en ZIP**. Firma los documentos con tu proceso habitual y guarda el resultado como PDF.
 4. **Carga los PDF firmados.** Usa **Cargar PDF** en la fila correspondiente o **Carga masiva PDF firmados**. En carga masiva, el archivo debe llamarse `<ID>.pdf` o terminar en `_<ID>.pdf`. Por ejemplo, para el ID ficticio `CIR-EJEMPLO`, puedes usar `CIR-EJEMPLO.pdf`.
 5. **Envía las cartas en Windows.** Revisa los destinatarios, selecciona las circularizaciones disponibles y pulsa **Enviar seleccionadas directamente**. Si el intento queda pendiente o incierto, consulta **Seguimiento** y revisa Outlook antes de reenviar.

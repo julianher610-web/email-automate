@@ -4,12 +4,17 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.worksheet.datavalidation import DataValidation
 from lxml import etree as E
 from contextlib import closing, contextmanager
+from copy import deepcopy
 from pathlib import Path
 from io import BytesIO
 import zipfile,re,uuid,datetime,sqlite3,json,sys
 import hashlib
 import logging
 from browser_security import install_browser_security
+from circularization_ids import (
+ COMPANY_CODE_FIELD, ID_PATTERN, initialize_reservations,
+ next_circularization_id, normalize_company_code, reserve_id,
+)
 from observability import (
  ERROR_LABELS, SYNC_COUNTS, SYNC_ERRORS, VERSION, SyncDiagnostics,
  duration_ms, error_type, install_http_logging, log_event, utc_now,
@@ -25,13 +30,14 @@ OBSERVATION_STARTED_AT = utc_now()
 
 @app.context_processor
 def template_context():
- return dict(outlook_available=OUTLOOK_AVAILABLE,outlook_required=OUTLOOK_REQUIRED,app_version=VERSION)
+ return dict(outlook_available=OUTLOOK_AVAILABLE,outlook_required=OUTLOOK_REQUIRED,app_version=VERSION,company_code_field=COMPANY_CODE_FIELD)
 
 NS={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
 TYPES={p.stem:p for p in (BASE/'plantillas').glob('*.docx')}
-HEAD=list(next(load_workbook(BASE/'Base de datos confirmaciones.xlsx',read_only=True)['BD'].values))
+with (BASE/'Base de datos confirmaciones.xlsx').open('rb') as source, closing(load_workbook(source,read_only=True)) as workbook:
+ with closing(workbook['BD'].values) as values:HEAD=list(next(values))
 THIRD=["TIPO DE CARTA","NombreTercero","CorreoContacto","NombreContacto","CargoContacto","DireccionTercero","TelefonoTercero","CiudadTercero"]
-GROUPS=[("Cliente de revisoría fiscal",["NombreCompaniaAuditada","NitCompaniaAuditada","CiudadCompania","NombreRepresentanteLegal","CargoFirmante","DestinatarioCliente"]),("Equipo auditor",["CorreoAsistenteAuditoria","CorreoSeniorAuditoria","CorreoRemitente"]),("Periodo",["FechaCorte","FechaIniciodeCorte","FechaFinaldecorte","PeriodoAuditado","FechaEmision","FechaLimiteRespuesta"])]
+GROUPS=[("Cliente de revisoría fiscal",["NombreCompaniaAuditada",COMPANY_CODE_FIELD,"NitCompaniaAuditada","CiudadCompania","NombreRepresentanteLegal","CargoFirmante","DestinatarioCliente"]),("Equipo auditor",["CorreoAsistenteAuditoria","CorreoSeniorAuditoria","CorreoRemitente"]),("Periodo",["FechaCorte","FechaIniciodeCorte","FechaFinaldecorte","PeriodoAuditado","FechaEmision","FechaLimiteRespuesta"])]
 COMMON=[h for _,hs in GROUPS for h in hs]
 OPTIONAL=set(THIRD[3:])
 THIRD=["_IdCircularizacion"]+THIRD
@@ -47,6 +53,32 @@ def fields(xml):
 def required(path):
  with zipfile.ZipFile(path) as z:
   return {m for n in z.namelist() if re.match(r'word/(document|header\d+|footer\d+)\.xml$',n) for p,ts in fields(E.fromstring(z.read(n))) for m in re.findall(r'\[([^\]]+)\]',''.join(t.text or '' for t in ts)) if m!='s'}
+
+def add_letter_reference(xml,identifier):
+ body=xml.find('w:body',NS)
+ paragraphs=body.findall('w:p',NS)
+ if any('[_IdCircularizacion]' in ''.join(t.text or '' for t in texts) for _,texts in fields(xml)):return
+ namespace='{'+NS['w']+'}'
+ anchor=next((p for p in paragraphs if '[FechaEmision]' in ''.join(p.xpath('.//w:t/text()',namespaces=NS))),None)
+ paragraph=None
+ if anchor is not None:
+  # Reuse a blank paragraph next to the date to keep the template's spacing.
+  for sibling in (anchor.getnext(),anchor.getprevious()):
+   if sibling is None or sibling.tag!=namespace+'p':continue
+   if ''.join(sibling.xpath('.//w:t/text()',namespaces=NS)).strip():continue
+   if sibling.xpath('.//w:br|.//w:drawing|.//w:pict|.//w:object|./w:pPr/w:sectPr|./w:pPr/w:pageBreakBefore',namespaces=NS):continue
+   paragraph=sibling
+   break
+ if paragraph is None:
+  paragraph=E.Element(namespace+'p')
+  if anchor is None:body.insert(0,paragraph)
+  else:anchor.addnext(paragraph)
+ run=E.SubElement(paragraph,namespace+'r')
+ if anchor is not None:
+  properties=anchor.find('w:r/w:rPr',NS)
+  if properties is not None:run.append(deepcopy(properties))
+ E.SubElement(run,namespace+'t').text=f'ID de circularización {identifier}'
+
 def generate(d):
  d=dict(d); d['NombreTercero']=d['NombreTercero'].upper(); d['NombreContacto']=d.get('NombreContacto','').upper(); path=TYPES[d['TIPO DE CARTA']]; out=BytesIO()
  for h in COMMON:
@@ -56,6 +88,8 @@ def generate(d):
    data=src.read(item.filename)
    if re.match(r'word/(document|header\d+|footer\d+)\.xml$',item.filename):
     xml=E.fromstring(data)
+    if item.filename=='word/document.xml' and d.get('_IdCircularizacion'):
+     add_letter_reference(xml,d['_IdCircularizacion'])
     for p,ts in fields(xml):
      original=''.join(t.text or '' for t in ts)
      pos=0; spans=[]
@@ -80,16 +114,21 @@ def generate(d):
 
 def val(v):
  return v.strftime('%d/%m/%Y') if isinstance(v,(datetime.date,datetime.datetime)) else str(v).strip() if v is not None else ''
-PAGE='''<!doctype html><html lang="es"><meta charset="utf-8"><title>Circularizaciones</title><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{max-width:1100px;margin:auto;padding:25px}section{background:white;padding:22px;border-radius:12px;margin-bottom:18px}button,a.btn{background:#205b94;color:white;padding:10px 16px;border:0;border-radius:6px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #ddd}small{color:#52677c}input,select{padding:9px;max-width:100%}.error{color:#a12626;white-space:pre-wrap}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión {{ app_version }} · Flujo unificado · Gestión de confirmaciones externas</header><main><section><h1 style="font-size:30px;margin-top:0">CONFIRMACIONES</h1>{% if not outlook_available %}<p>{{outlook_required}}</p>{% endif %}<div style="width:56px;height:3px;background:#f0b323"></div><p>La norma de auditoría pertinente es la NIA 505, Confirmaciones externas. La norma especifica que el objetivo del auditor, al utilizar procedimientos de confirmación externa, es diseñar y aplicar dichos procedimientos para obtener pruebas de auditoría pertinentes y fiables, aunque las normas internacionales de auditoría no exigen expresamente la utilización de confirmaciones externas.</p><p><strong>Manual de Auditoría Global de Crowe · Capítulo 27</strong></p><a class="btn" href="/static/Capitulo_27.pdf" target="_blank" rel="noopener">Consultar metodología de auditoría (PDF)</a></section><details {% if not jobs %}open{% endif %}><summary style="font-size:22px;font-weight:700;cursor:pointer;padding:18px 22px;background:white;border-radius:12px;margin-bottom:18px">Crear nuevo encargo</summary><section><h2>Crear encargo</h2><form method="post" action="/encargo"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">{% for title,hs in groups %}<h3>{{title}}</h3><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px">{% for h in hs %}<label>{{labels.get(h,h)}}<br><input name="{{h}}" required {% if h.startswith('Fecha') %}type="date"{% elif 'Correo' in h or h=='DestinatarioCliente' %}type="email"{% endif %} value="{{defaults.get(h,'')}}"></label>{% endfor %}</div>{% endfor %}<p><button>Guardar encargo</button></p></form></section></details><section><h2>Encargos existentes</h2><p class="error">{{error}}</p><form method="get" action="/"><select name="cliente" onchange="this.form.submit()"><option value="">Seleccione encargo</option>{% for i,d in jobs %}<option value="{{key(d)}}" {% if key(d)==cliente %}selected{% endif %}>{{d.NombreCompaniaAuditada}} | {{d.FechaCorte}}</option>{% endfor %}</select><noscript><button>Consultar</button></noscript></form>{% if selected_id %}<p><a class="btn" href="/editar/{{selected_id}}">Editar encargo</a></p><p>{{selected.NombreCompaniaAuditada}} | NIT {{selected.NitCompaniaAuditada}} | {{selected.FechaCorte}}</p>{% endif %}</section><section><h2>Importar terceros</h2><p>Seleccione el encargo y cargue el Excel de nueve columnas (ID opcional; se genera si queda vacío). </p><form method="post" action="/importar" enctype="multipart/form-data"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="encargo" value="{{selected_id or ''}}"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="excel" accept=".xlsx" required><button {% if not selected_id %}disabled{% endif %}>Validar e importar</button></form><a href="/terceros">Descargar Excel simplificado</a> · <a href="/consolidado?cliente={{cliente|urlencode}}">Exportar consolidado</a> · <a href="/base">Base original (referencia)</a></section><section><h2>Gestión de cartas y envío ({{rows|length}})</h2>{% if cliente %}<p><a class="btn" href="/lote?cliente={{cliente|urlencode}}">Descargar cartas Word en ZIP</a></p><h3>Carga masiva PDF firmados</h3><form method="post" action="/masivos" enctype="multipart/form-data"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="pdfs" multiple accept=".pdf" required><button>Cargar PDF masivamente</button></form>{% if outlook_available %}<form id="batchsend" method="post" action="/enviar" onsubmit="return confirm('¿Autoriza el envío de las cartas seleccionadas?')"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="cliente" value="{{cliente}}"><p>Remitente: {{selected.CorreoRemitente or 'Sin configurar: edite el encargo'}}</p><button type="button" onclick="document.querySelectorAll('input[name=ids]:not(:disabled)').forEach(x=>x.checked=true)">Seleccionar todas disponibles</button> <button {% if not selected.CorreoRemitente %}disabled{% endif %}>Enviar seleccionadas directamente</button></form>{% endif %}<table><tr>{% if outlook_available %}<th></th>{% endif %}<th>ID</th><th>Tercero</th><th>Tipo</th><th>Correo tercero</th><th>Documento</th><th>Firma</th><th>Estado</th></tr>{% for id,d in rows %}{% set e,r,n,b=tr.get(id,([], '', '',0)) %}<tr>{% if outlook_available %}<td><input form="batchsend" type="checkbox" name="ids" value="{{id}}" {% if id not in signed or e or r or b %}disabled{% endif %}></td>{% endif %}<td>{{id}}</td><td>{{d.NombreTercero}}</td><td>{{d['TIPO DE CARTA']}}</td><td>{{d.CorreoContacto}}</td><td><a href="/carta/{{id}}">Word</a></td><td>{% if id in signed %}<a href="/firmada/{{id}}">PDF cargado</a>{% else %}<form method="post" action="/firma/{{id}}" enctype="multipart/form-data"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="file" name="pdf" accept=".pdf" required><button>Cargar PDF</button></form>{% endif %}</td><td>{{'Respondida' if r else 'Enviada' if e else 'Revisar' if b else 'Pendiente'}}<br><small>{{n}}</small></td></tr>{% endfor %}</table>{% else %}<p>Seleccione un encargo para gestionar sus cartas.</p>{% endif %}</section><section><h2>Seguimiento e informes</h2>{% if cliente %}<a class="btn" href="/seguimiento?cliente={{cliente|urlencode}}">Abrir tablero e informes</a>{% endif %}</section>{% if outlook_available %}<section><h2>Integración Microsoft 365</h2><p>Outlook clásico: envíos y seguimiento local. </p></section>{% endif %}</main></html>'''
+PAGE='''<!doctype html><html lang="es"><meta charset="utf-8"><title>Circularizaciones</title><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{max-width:1100px;margin:auto;padding:25px}section{background:white;padding:22px;border-radius:12px;margin-bottom:18px}button,a.btn{background:#205b94;color:white;padding:10px 16px;border:0;border-radius:6px;text-decoration:none;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #ddd}small{color:#52677c}input,select{padding:9px;max-width:100%}.error{color:#a12626;white-space:pre-wrap}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión {{ app_version }} · Flujo unificado · Gestión de confirmaciones externas</header><main><section><h1 style="font-size:30px;margin-top:0">CONFIRMACIONES</h1>{% if not outlook_available %}<p>{{outlook_required}}</p>{% endif %}<div style="width:56px;height:3px;background:#f0b323"></div><p>La norma de auditoría pertinente es la NIA 505, Confirmaciones externas. La norma especifica que el objetivo del auditor, al utilizar procedimientos de confirmación externa, es diseñar y aplicar dichos procedimientos para obtener pruebas de auditoría pertinentes y fiables, aunque las normas internacionales de auditoría no exigen expresamente la utilización de confirmaciones externas.</p><p><strong>Manual de Auditoría Global de Crowe · Capítulo 27</strong></p><a class="btn" href="/static/Capitulo_27.pdf" target="_blank" rel="noopener">Consultar metodología de auditoría (PDF)</a></section><details {% if not jobs %}open{% endif %}><summary style="font-size:22px;font-weight:700;cursor:pointer;padding:18px 22px;background:white;border-radius:12px;margin-bottom:18px">Crear nuevo encargo</summary><section><h2>Crear encargo</h2><form method="post" action="/encargo"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">{% for title,hs in groups %}<h3>{{title}}</h3><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px">{% for h in hs %}<label>{{labels.get(h,h)}}<br><input name="{{h}}" required {% if h == company_code_field %}maxlength="20" pattern="[A-Za-z0-9]+" autocapitalize="characters"{% endif %} {% if h.startswith('Fecha') %}type="date"{% elif 'Correo' in h or h=='DestinatarioCliente' %}type="email"{% endif %} value="{{defaults.get(h,'')}}"></label>{% endfor %}</div>{% endfor %}<p><button>Guardar encargo</button></p></form></section></details><section><h2>Encargos existentes</h2><p class="error">{{error}}</p><form method="get" action="/"><select name="cliente" onchange="this.form.submit()"><option value="">Seleccione encargo</option>{% for i,d in jobs %}<option value="{{key(d)}}" {% if key(d)==cliente %}selected{% endif %}>{{d.NombreCompaniaAuditada}} | {{d.FechaCorte}}</option>{% endfor %}</select><noscript><button>Consultar</button></noscript></form>{% if selected_id %}<p><a class="btn" href="/editar/{{selected_id}}">Editar encargo</a></p><p>{{selected.NombreCompaniaAuditada}} | NIT {{selected.NitCompaniaAuditada}} | {{selected.FechaCorte}}</p>{% endif %}</section><section><h2>Importar terceros</h2><p>Seleccione el encargo y cargue el Excel. Deje el ID vacío para generarlo a partir del tipo de carta, la sigla y la fecha de corte. </p><form method="post" action="/importar" enctype="multipart/form-data"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="encargo" value="{{selected_id or ''}}"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="excel" accept=".xlsx" required><button {% if not selected_id %}disabled{% endif %}>Validar e importar</button></form><a href="/terceros">Descargar Excel simplificado</a> · <a href="/consolidado?cliente={{cliente|urlencode}}">Exportar consolidado</a> · <a href="/base">Base original (referencia)</a></section><section><h2>Gestión de cartas y envío ({{rows|length}})</h2>{% if cliente %}<p><a class="btn" href="/lote?cliente={{cliente|urlencode}}">Descargar cartas Word en ZIP</a></p><h3>Carga masiva PDF firmados</h3><form method="post" action="/masivos" enctype="multipart/form-data"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="cliente" value="{{cliente}}"><input type="file" name="pdfs" multiple accept=".pdf" required><button>Cargar PDF masivamente</button></form>{% if outlook_available %}<form id="batchsend" method="post" action="/enviar" onsubmit="return confirm('¿Autoriza el envío de las cartas seleccionadas?')"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="cliente" value="{{cliente}}"><p>Remitente: {{selected.CorreoRemitente or 'Sin configurar: edite el encargo'}}</p><button type="button" onclick="document.querySelectorAll('input[name=ids]:not(:disabled)').forEach(x=>x.checked=true)">Seleccionar todas disponibles</button> <button {% if not selected.CorreoRemitente %}disabled{% endif %}>Enviar seleccionadas directamente</button></form>{% endif %}<table><tr>{% if outlook_available %}<th></th>{% endif %}<th>ID</th><th>Tercero</th><th>Tipo</th><th>Correo tercero</th><th>Documento</th><th>Firma</th><th>Estado</th></tr>{% for id,d in rows %}{% set e,r,n,b=tr.get(id,([], '', '',0)) %}<tr>{% if outlook_available %}<td><input form="batchsend" type="checkbox" name="ids" value="{{id}}" {% if id not in signed or e or r or b %}disabled{% endif %}></td>{% endif %}<td>{{id}}</td><td>{{d.NombreTercero}}</td><td>{{d['TIPO DE CARTA']}}</td><td>{{d.CorreoContacto}}</td><td><a href="/carta/{{id}}">Word</a></td><td>{% if id in signed %}<a href="/firmada/{{id}}">PDF cargado</a>{% else %}<form method="post" action="/firma/{{id}}" enctype="multipart/form-data"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="file" name="pdf" accept=".pdf" required><button>Cargar PDF</button></form>{% endif %}</td><td>{{'Respondida' if r else 'Enviada' if e else 'Revisar' if b else 'Pendiente'}}<br><small>{{n}}</small></td></tr>{% endfor %}</table>{% else %}<p>Seleccione un encargo para gestionar sus cartas.</p>{% endif %}</section><section><h2>Seguimiento e informes</h2>{% if cliente %}<a class="btn" href="/seguimiento?cliente={{cliente|urlencode}}">Abrir tablero e informes</a>{% endif %}</section>{% if outlook_available %}<section><h2>Integración Microsoft 365</h2><p>Outlook clásico: envíos y seguimiento local. </p></section>{% endif %}</main></html>'''
+def read_records(c):
+ return [(i,json.loads(d)) for i,d in c.execute('select id,datos from registros')]
+
 def records():
- with db() as c:return [(i,json.loads(d)) for i,d in c.execute('select id,datos from registros')]
+ with db() as c:return read_records(c)
 def key(d):return d['NombreCompaniaAuditada']+' | '+d['NitCompaniaAuditada']+' | '+d['FechaCorte']
 def jobs():
  with db() as c:return [(i,json.loads(d)) for i,d in c.execute('select id,datos from encargos')]
 @app.post('/encargo')
 def encargo():
  d={h:request.form.get(h,'').strip() for h in COMMON}
- if not all(d.values()):return home('Complete los datos del encargo.')
+ if not all(d[h] for h in COMMON if h!=COMPANY_CODE_FIELD):return home('Complete los datos del encargo.')
+ try:d[COMPANY_CODE_FIELD]=normalize_company_code(d[COMPANY_CODE_FIELD])
+ except ValueError as ex:return home(str(ex))
  try:
   for h in COMMON:
    if h.startswith('Fecha'):d[h]=datetime.date.fromisoformat(d[h]).strftime('%d/%m/%Y')
@@ -108,31 +147,63 @@ def terceros():
 def home(error=''):
  allrows=records(); clients=sorted({key(d) for _,d in jobs()}); cliente=request.values.get('cliente',''); cliente=cliente if cliente in clients else (clients[0] if len(clients)==1 else '');selected_id,selected=next(((i,d) for i,d in jobs() if key(d)==cliente),(None,{}));return render_template_string(PAGE,tr=tracking(),key=key,selected_id=selected_id,selected=selected,error=error,groups=GROUPS,labels=LABELS,jobs=jobs(),signed=signed_ids(),defaults={'FechaEmision':datetime.date.today().isoformat(),'PeriodoAuditado':str(datetime.date.today().year)},rows=[(i,d) for i,d in allrows if cliente and key(d)==cliente],clients=clients,cliente=cliente)
 app.add_url_rule('/','home',home)
+
+class ImportValidationError(ValueError):
+ pass
+
 @app.post('/importar')
 def importar():
  try:
-  w=load_workbook(BytesIO(request.files['excel'].read()),read_only=True,data_only=True); it=iter(w['Terceros'].values); headers=list(next(it)); common=dict(jobs()).get(request.form.get('encargo'));
-  if not common:raise ValueError('Seleccione un encargo válido.')
-  if headers not in (THIRD,THIRD[1:]):raise ValueError('Los encabezados no coinciden con la base original.')
-  errors=[]; batch=[]; seen=set(); existing=records(); signatures={(key(d),d['TIPO DE CARTA'],d['NombreTercero'],d['CorreoContacto'].lower()) for _,d in existing}; recipients={key(d):d['DestinatarioCliente'].lower() for _,d in existing}
-  for n,row in enumerate(it,2):
-   if not any(v is not None and v!='' for v in row[:23]):continue
-   d={h:'' for h in HEAD};d.update(common);d.update({h:val(v) for h,v in zip(headers,row)});d['TIPO DE CARTA']=d['TIPO DE CARTA'].upper(); t=d['TIPO DE CARTA'];
-   if t not in TYPES:errors.append(f'Fila {n}: tipo inválido');continue
-   missing=[h for h in (required(TYPES[t])-OPTIONAL)|{'DestinatarioCliente','NitCompaniaAuditada','CorreoContacto','NombreTercero'} if not d.get(h)]
-   if missing:errors.append(f'Fila {n}: faltan '+', '.join(sorted(missing)));continue
-   if any(not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',d[h]) for h in ['DestinatarioCliente','CorreoContacto']):errors.append(f'Fila {n}: correo inválido');continue
-   k=key(d); sig=(k,t,d['NombreTercero'],d['CorreoContacto'].lower())
-   if sig in signatures:errors.append(f'Fila {n}: posible duplicado');continue
-   if k in recipients and recipients[k]!=d['DestinatarioCliente'].lower():errors.append(f'Fila {n}: destinatario para firma inconsistente');continue
-   recipients[k]=d['DestinatarioCliente'].lower();signatures.add(sig);i=d.get('_IdCircularizacion') or ('CIR-'+uuid.uuid4().hex[:16].upper());i=i.upper()
-   if not re.fullmatch(r'[A-Z0-9][A-Z0-9_-]{0,79}',i):errors.append(f'Fila {n}: ID inválido (letras, números, guion o guion bajo)');continue
-   if i.casefold() in seen or any(x.casefold()==i.casefold() for x,_ in existing):errors.append(f'Fila {n}: ID duplicado');continue
-   seen.add(i.casefold());d['_IdCircularizacion']=i;batch.append((i,json.dumps(d,ensure_ascii=False)))
-  if errors:return home('\n'.join(errors))
-  if not batch:return home('No hay registros para importar.')
-  with db() as c:c.executemany('insert into registros values (?,?)',batch)
-  return redirect(url_for('home',cliente=key(common)))
+  excel=BytesIO(request.files['excel'].read())
+  with closing(load_workbook(excel,read_only=True,data_only=True)) as workbook, db() as c:
+   sheet_rows=iter(workbook['Terceros'].values)
+   headers=list(next(sheet_rows,()))
+   if headers not in (THIRD,THIRD[1:]):raise ImportValidationError('Los encabezados no coinciden con la base original.')
+
+   c.execute('begin immediate')
+   job=c.execute('select datos from encargos where id=?',(request.form.get('encargo'),)).fetchone()
+   if not job:raise ImportValidationError('Seleccione un encargo válido.')
+   common=json.loads(job[0]); job_key=key(common)
+   initialize_reservations(c)
+   existing=[d for _,d in read_records(c) if key(d)==job_key]
+   signatures={(d['TIPO DE CARTA'],d['NombreTercero'],d['CorreoContacto'].lower()) for d in existing}
+   recipient=existing[-1]['DestinatarioCliente'].lower() if existing else None
+   errors=[]; pending=[]; template_fields={}
+   for n,row in enumerate(sheet_rows,2):
+    if not any(v is not None and v!='' for v in row[:23]):continue
+    d={h:'' for h in HEAD};d.update(common);d.update({h:val(v) for h,v in zip(headers,row)})
+    letter_type=d['TIPO DE CARTA'].upper();d['TIPO DE CARTA']=letter_type
+    if letter_type not in TYPES:errors.append(f'Fila {n}: tipo inválido');continue
+    if letter_type not in template_fields:
+     template_fields[letter_type]=(required(TYPES[letter_type])-OPTIONAL-{'_IdCircularizacion'})|{'DestinatarioCliente','NitCompaniaAuditada','CorreoContacto','NombreTercero'}
+    missing=[h for h in template_fields[letter_type] if not d.get(h)]
+    if missing:errors.append(f'Fila {n}: faltan '+', '.join(sorted(missing)));continue
+    if any(not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',d[h]) for h in ['DestinatarioCliente','CorreoContacto']):errors.append(f'Fila {n}: correo inválido');continue
+    signature=(letter_type,d['NombreTercero'],d['CorreoContacto'].lower())
+    if signature in signatures:errors.append(f'Fila {n}: posible duplicado');continue
+    if recipient is not None and recipient!=d['DestinatarioCliente'].lower():errors.append(f'Fila {n}: destinatario para firma inconsistente');continue
+    recipient=d['DestinatarioCliente'].lower();signatures.add(signature)
+
+    identifier=d.get('_IdCircularizacion','').upper()
+    if identifier and not re.fullmatch(ID_PATTERN,identifier):
+     errors.append(f'Fila {n}: ID inválido (letras, números, guion o guion bajo)');continue
+    # Reserve explicit IDs first so automatic IDs also skip those in this batch.
+    if identifier and not reserve_id(c,identifier):
+     errors.append(f'Fila {n}: ID duplicado o reservado');continue
+    d['_IdCircularizacion']=identifier;pending.append(d)
+
+   if errors:raise ImportValidationError('\n'.join(errors))
+   if not pending:raise ImportValidationError('No hay registros para importar.')
+   if any(not d['_IdCircularizacion'] for d in pending):
+    try:company_code=normalize_company_code(common.get(COMPANY_CODE_FIELD,''))
+    except ValueError:raise ImportValidationError('Complete la sigla en Editar encargo para generar los ID automáticamente.') from None
+    counters={}
+    for d in pending:
+     if not d['_IdCircularizacion']:
+      d['_IdCircularizacion']=next_circularization_id(c,d['TIPO DE CARTA'],company_code,common['FechaCorte'],counters)
+   c.executemany('insert into registros values (?,?)',((d['_IdCircularizacion'],json.dumps(d,ensure_ascii=False)) for d in pending))
+  return redirect(url_for('home',cliente=job_key))
+ except ImportValidationError as ex:return home(str(ex))
  except Exception as e:return home('No se pudo importar: '+str(e))
 @app.get('/consolidado')
 def consolidado():
@@ -149,15 +220,15 @@ def base():return send_file(BASE/'Base de datos confirmaciones.xlsx',as_attachme
 def carta(id):
  d=dict(records()).get(id)
  if not d:return 'No encontrado',404
- return send_file(generate(d),download_name=id+'.docx',as_attachment=True)
+ return send_file(generate(dict(d,_IdCircularizacion=id)),download_name=id+'.docx',as_attachment=True)
 @app.get('/lote')
 def lote():
  c=request.args.get('cliente',''); out=BytesIO()
  with zipfile.ZipFile(out,'w') as z:
   for i,d in records():
-   if c and key(d)==c:z.writestr(d['TIPO DE CARTA']+'_'+re.sub(r'[^\w.-]','_',d['NombreTercero'])[:70]+'_'+i+'.docx',generate(d).read())
+   if c and key(d)==c:z.writestr(d['TIPO DE CARTA']+'_'+re.sub(r'[^\w.-]','_',d['NombreTercero'])[:70]+'_'+i+'.docx',generate(dict(d,_IdCircularizacion=i)).read())
  out.seek(0);return send_file(out,download_name='Cartas.zip',as_attachment=True)
-LABELS=dict(zip(COMMON,['Razón social','NIT','Ciudad','Representante legal','Cargo del firmante','Correo del cliente para firma','Correo del asistente','Correo del senior','Cuenta Outlook remitente','Fecha de corte','Inicio del período','Fin del período','Año auditado','Fecha de emisión','Fecha límite de respuesta']))
+LABELS=dict(zip(COMMON,['Razón social','Sigla de la compañía auditada','NIT','Ciudad','Representante legal','Cargo del firmante','Correo del cliente para firma','Correo del asistente','Correo del senior','Cuenta Outlook remitente','Fecha de corte','Inicio del período','Fin del período','Año auditado','Fecha de emisión','Fecha límite de respuesta']))
 def signed_ids():
  with db() as c:
   c.execute('create table if not exists firmas(id text primary key, pdf blob, fecha text)')
@@ -183,21 +254,25 @@ def editar(id):
  
  if request.method=='POST':
   new={h:request.form.get(h,'').strip() for h in COMMON}
-  if not all(new.values()):return 'Complete los campos. Regrese al formulario de edición.',400
+  if not all(new[h] for h in COMMON if h!=COMPANY_CODE_FIELD):return 'Complete los campos. Regrese al formulario de edición.',400
+  new[COMPANY_CODE_FIELD]=request.form.get(COMPANY_CODE_FIELD,old.get(COMPANY_CODE_FIELD,'')).strip()
+  if new[COMPANY_CODE_FIELD] or old.get(COMPANY_CODE_FIELD):
+   try:new[COMPANY_CODE_FIELD]=normalize_company_code(new[COMPANY_CODE_FIELD])
+   except ValueError as ex:return str(ex),400
   try:
    for h in COMMON:
     if h.startswith('Fecha'):new[h]=datetime.date.fromisoformat(new[h]).strftime('%d/%m/%Y')
   except ValueError:return 'Fecha inválida. Regrese al formulario de edición.',400
   if any(i!=id and key(d)==key(new) for i,d in jobs()):return 'Encargo duplicado.',400
   changed={h for h in COMMON if new[h]!=old.get(h)}
-  if changed-{'CorreoAsistenteAuditoria','CorreoSeniorAuditoria','DestinatarioCliente','CorreoRemitente'} and any(i in signed_ids() for i,d in related):return home('Para cambiar datos impresos en cartas firmadas, cree un nuevo encargo. Puede editar los correos del equipo y del cliente sin perder los PDF.')
+  if changed-{'CorreoAsistenteAuditoria','CorreoSeniorAuditoria','DestinatarioCliente','CorreoRemitente',COMPANY_CODE_FIELD} and any(i in signed_ids() for i,d in related):return home('Para cambiar datos impresos en cartas firmadas, cree un nuevo encargo. Puede editar los correos del equipo y del cliente sin perder los PDF.')
   with db() as c:
    c.execute('update encargos set datos=? where id=?',(json.dumps(new,ensure_ascii=False),id))
    for i,d in related:
     d.update(new);c.execute('update registros set datos=? where id=?',(json.dumps(d,ensure_ascii=False),i))
   return redirect(url_for('home',cliente=key(new)))
  vals={h:datetime.datetime.strptime(old[h],'%d/%m/%Y').date().isoformat() if h.startswith('Fecha') and old.get(h) else old.get(h,'') for h in COMMON}
- return render_template_string('''<meta charset="utf-8"><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{padding:25px}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión {{ app_version }} · Flujo unificado · Gestión de confirmaciones externas</header><main><h1>Editar encargo</h1><form method="post"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">{% for h,v in vals.items() %}<p><label>{{labels.get(h,h)}} <input name="{{h}}" value="{{v}}" {% if h.startswith('Fecha') %}type="date"{% endif %} required></label></p>{% endfor %}<button>Guardar cambios</button></form><a href="/">Cancelar</a></main>''',vals=vals,labels=LABELS)
+ return render_template_string('''<meta charset="utf-8"><style>body{font:15px system-ui;background:#eef2f7;color:#18304c;margin:0}header{background:#18304c;color:white;padding:24px 5%}main{padding:25px}</style><header><img src="/static/crowe_transparente.png" style="float:left;width:180px;margin:12px 24px 0 0;border-radius:4px"><h1>Circularizaciones | Auditoría</h1>Versión {{ app_version }} · Flujo unificado · Gestión de confirmaciones externas</header><main><h1>Editar encargo</h1><form method="post"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">{% for h,v in vals.items() %}<p><label>{{labels.get(h,h)}} <input name="{{h}}" value="{{v}}" {% if h == company_code_field %}maxlength="20" pattern="[A-Za-z0-9]+" autocapitalize="characters"{% endif %} {% if h.startswith('Fecha') %}type="date"{% endif %} {% if h != company_code_field or v %}required{% endif %}></label></p>{% endfor %}<button>Guardar cambios</button></form><a href="/">Cancelar</a></main>''',vals=vals,labels=LABELS)
 @app.post('/eliminar/<id>')
 def eliminar(id):
  old=dict(jobs()).get(id)

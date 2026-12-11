@@ -54,6 +54,7 @@ class BrowserSecurityTests(unittest.TestCase):
 
     def create_job(self, token):
         data = {field: '2025-12-31' if field.startswith('Fecha') else 'Dato de prueba' for field in project.COMMON}
+        data[project.COMPANY_CODE_FIELD] = 'EMP'
         data['PeriodoAuditado'] = '2025'
         data['DestinatarioCliente'] = 'cliente@example.test'
         data['CorreoRemitente'] = 'auditoria@example.test'
