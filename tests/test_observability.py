@@ -10,7 +10,9 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import app as project
+from browser_security import CSRF_FIELD
 from observability import LOG_BACKUPS, LocalLogHandler
+from test_browser_security import form_token
 
 
 class LocalObservabilityTests(unittest.TestCase):
@@ -33,6 +35,10 @@ class LocalObservabilityTests(unittest.TestCase):
 
     def logs(self):
         return [json.loads(line) for line in self.log_path.read_text(encoding='utf-8').splitlines()]
+
+    def post_sync(self):
+        page = self.client.get('/').get_data(as_text=True)
+        return self.client.post('/sincronizar', data={CSRF_FIELD: form_token(page)})
 
     def cycles(self):
         with project.db() as connection:
@@ -63,7 +69,9 @@ class LocalObservabilityTests(unittest.TestCase):
         self.assertEqual((matched['event'], matched['route'], matched['method'], matched['status_code']),
                          ('http.request.completed', '/evidencia/<id>/<name>', 'GET', 404))
         self.assertEqual((matched['request_id'], matched['level'], matched['error_type']), (request_id, 'WARNING', 'client_error'))
-        self.assertEqual((matched['service'], matched['version'], matched['environment']), ('circularizaciones', '7.3', 'local'))
+        version = Path(project.__file__).with_name('VERSION').read_text(encoding='ascii').strip()
+        self.assertEqual((matched['service'], matched['version'], matched['environment']), ('circularizaciones', version, 'local'))
+        self.assertIn('Versión ' + version, self.client.get('/').get_data(as_text=True))
         self.assertGreaterEqual(matched['duration_ms'], 0)
         self.assertIsNotNone(datetime.datetime.fromisoformat(matched['timestamp']).tzinfo)
         self.assertEqual(unmatched['route'], '<sin_ruta>')
@@ -100,7 +108,7 @@ class LocalObservabilityTests(unittest.TestCase):
             diagnostics.counts['received_archived'] = 2
 
         with patch.object(project, 'sync_outlook', side_effect=succeed):
-            response = self.client.post('/sincronizar')
+            response = self.post_sync()
 
         self.assertEqual(response.status_code, 200)
         self.assertIn('Éxito', response.get_data(as_text=True))
@@ -109,7 +117,8 @@ class LocalObservabilityTests(unittest.TestCase):
         self.assertEqual(json.loads(row['counts'])['received_archived'], 2)
         self.assertLessEqual(row['started_at'], row['finished_at'])
         self.assertGreaterEqual(row['duration_ms'], 0)
-        started, ended, http = self.logs()
+        form_http, started, ended, http = self.logs()
+        self.assertEqual(form_http['route'], '/')
         self.assertEqual([record['event'] for record in (started, ended, http)],
                          ['outlook.sync.started', 'outlook.sync.completed', 'http.request.completed'])
         self.assertEqual(started['cycle_id'], row['cycle_id'])
@@ -122,7 +131,7 @@ class LocalObservabilityTests(unittest.TestCase):
             project.run_outlook_cycle('automatic')
         later = self.now + datetime.timedelta(minutes=3)
         with patch.object(project, 'utc_now', return_value=later), patch.object(project, 'sync_outlook', side_effect=OSError(self.secret)):
-            response = self.client.post('/sincronizar')
+            response = self.post_sync()
 
         page = response.get_data(as_text=True)
         self.assertIn('Fallo', page)
@@ -196,7 +205,7 @@ class LocalObservabilityTests(unittest.TestCase):
     def test_fallo_al_persistir_muestra_resultado_y_registra_solo_tipo_de_error(self):
         with patch.object(project, 'sync_outlook', side_effect=RuntimeError(self.secret)), \
              patch.object(project, 'save_sync_cycle', side_effect=sqlite3.OperationalError(self.secret)):
-            page = self.client.post('/sincronizar').get_data(as_text=True)
+            page = self.post_sync().get_data(as_text=True)
 
         self.assertIn('Fallo', page)
         self.assertIn('No se pudo guardar o leer el historial', page)

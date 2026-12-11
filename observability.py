@@ -8,12 +8,13 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from flask import g, got_request_exception, has_request_context, request
 
 
 SERVICE = 'circularizaciones'
-VERSION = '7.3'
+VERSION = Path(__file__).with_name('VERSION').read_text(encoding='ascii').strip()
 LOG_MAX_BYTES = 1024 * 1024
 LOG_BACKUPS = 3
 HTTP_METHODS = frozenset(('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'CONNECT', 'TRACE'))
@@ -36,6 +37,7 @@ SYNC_ERRORS = {
     'outlook_unavailable': 'Outlook no disponible',
     'sent_folder': 'Acceso a elementos enviados',
     'sent_item': 'Procesamiento de correo enviado',
+    'send_reconciliation': 'Conciliación de intentos de envío',
     'incoming_evidence': 'Archivo de evidencia recibida',
     'inbox_item': 'Procesamiento de correo recibido',
     'inbox_subfolder': 'Acceso a subcarpeta',
