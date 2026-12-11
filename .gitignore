@@ -1,5 +1,6 @@
 .venv/
 .venv-mac/
+/.inicio-windows.lock
 __pycache__/
 *.py[cod]
 .env

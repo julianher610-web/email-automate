@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 from openpyxl import load_workbook
 
 import app as project
+from browser_security import CSRF_FIELD
+from test_browser_security import form_token
 
 
 class Collection(list):
@@ -191,7 +193,8 @@ class OutlookTrackingTests(unittest.TestCase):
         first = self.add_mail('primera', self.contact)
         self.synchronize()
         confirmed = first.ReceivedTime.date().isoformat()
-        response = self.client.post(f'/respuesta/{self.case}', data={'cliente': self.job, 'fecha': confirmed})
+        token = form_token(self.page())
+        response = self.client.post(f'/respuesta/{self.case}', data={'cliente': self.job, 'fecha': confirmed, CSRF_FIELD: token})
         self.assertEqual(response.status_code, 302)
         later = self.add_mail('posterior', self.contact, days=3, subject='RE correo posterior')
         self.synchronize()
