@@ -112,14 +112,15 @@ class BrowserSecurityTests(unittest.TestCase):
                 else:
                     self.assertEqual(fields, [])
         self.assertEqual(post_actions, {
-            '/encargo', '/importar', '/masivos', '/enviar', f'/firma/{self.case}', f'/editar/{job_id}',
+            '/encargo', '/encargos/importar', '/importar', '/masivos', '/enviar', f'/firma/{self.case}', f'/editar/{job_id}',
             '/sincronizar', f'/respuesta/{self.case}',
         })
 
     def test_todo_post_sin_token_o_con_token_invalido_se_detiene_antes_de_la_vista(self):
         self.client.get('/')
         endpoints = {
-            '/encargo': 'encargo', '/importar': 'importar', '/masivos': 'masivos', '/enviar': 'enviar',
+            '/encargo': 'encargo', '/encargos/importar': 'importar_encargos', '/importar': 'importar',
+            '/masivos': 'masivos', '/enviar': 'enviar',
             '/sincronizar': 'sincronizar', '/editar/ficticio': 'editar', '/eliminar/ficticio': 'eliminar',
             '/borrador/ficticio': 'borrador', '/firma/ficticio': 'firma', '/respuesta/ficticio': 'respuesta',
         }
